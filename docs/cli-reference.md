@@ -69,10 +69,25 @@ run does not impose that requirement when the count is unset.
 | <a id="option-s3_connect_timeout"></a>`--s3-connect-timeout` | `S3GC_S3_CONNECT_TIMEOUT` / `s3_connect_timeout` | `15`. Integer S3 connection timeout in seconds. |
 | <a id="option-s3_read_timeout"></a>`--s3-read-timeout` | `S3GC_S3_READ_TIMEOUT` / `s3_read_timeout` | `120`. Integer S3 read timeout in seconds. |
 | <a id="option-s3_retries"></a>`--s3-retries` | `S3GC_S3_RETRIES` / `s3_retries` | `3`. Integer HTTP retry count for transient S3 errors. |
+| <a id="option-s3_delete_retries"></a>`--s3-delete-retries` | `S3GC_S3_DELETE_RETRIES` / `s3_delete_retries` | `3`. Integer retry rounds for keys that a batch `DeleteObjects` response reports as failed with `InternalError`. `0` disables these retries; a negative value is rejected before any deletion. |
 
 HTTP retries happen within a running process. Batch deletion can also reconnect
 and retry once after a transport failure. These retries are separate from
 Kubernetes Job reruns, which the manifest disables.
+
+A batch `DeleteObjects` request can succeed at the HTTP level and still report
+errors for individual keys. Successful keys in that response are checkpointed
+first. Keys that failed with `InternalError` are then resent alone, with
+exponential backoff and full jitter starting at 1 second, for at most
+`--s3-delete-retries` rounds and 20 seconds of elapsed retry time per batch.
+The deadline is fixed because the ClickHouse result stream is paused while
+deletion retries. Each round writes a `retry` run-log event. Any other error
+code, a spent retry budget, or an error that does not name a key from the
+request stops the delete with `S3DeletionError`. An error that cannot be
+matched to a requested key checkpoints nothing from that response. Unresolved
+keys stay in the inventory for a replacement Job. Per-object deletion, used
+for GCS, relies on `--s3-retries` only. The Kubernetes renderer does not set
+this option, so Jobs use the default.
 
 Static mode does not automatically read the standard `AWS_ACCESS_KEY_ID` and
 `AWS_SECRET_ACCESS_KEY` variables. Supply the corresponding `S3GC_*` values

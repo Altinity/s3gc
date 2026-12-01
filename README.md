@@ -27,7 +27,9 @@ Deleting an object is irreversible. `s3gc` preserves the following controls:
   for the optional delayed re-check.
 - A failed delete Job does not retry automatically. Confirmed batches remain
   checkpointed, so a replacement Job can resume with the same collection-table
-  prefix.
+  prefix. Within a running Job, keys that a batch delete reports as failed
+  with S3 `InternalError` are retried a bounded number of times; see
+  [`--s3-delete-retries`](docs/cli-reference.md#option-s3_delete_retries).
 - Set `USEAGE_HOURS` to at least 24 in the renderer, or `S3GC_USEAGE` for a
   direct run. This window protects objects uploaded before ClickHouse registers
   their paths. Shorter windows are for isolated development fixtures only.

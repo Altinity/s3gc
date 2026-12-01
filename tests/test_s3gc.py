@@ -78,6 +78,7 @@ def args_factory():
             "usetotal": None,
             "samples": 1,
             "deletebatchsize": 1000,
+            "s3_delete_retries": 3,
             "order_by_objpath": False,
             "interactive_flag": False,
             "use_remove_objects": True,
@@ -2270,3 +2271,294 @@ def test_main_stops_before_any_ddl_when_a_replica_is_down(s3gc_module, args_fact
         main()
 
     assert (exit_info.value.code, steps) == (1, ["connect_to_ch", "preflight_database_replicas"])
+
+
+# ---------------------------------------------------------------------------
+# Per-key DeleteObjects retries. S3 can answer HTTP 200 with per-key errors in
+# the body; two production delete attempts stopped on InternalError that way.
+# ---------------------------------------------------------------------------
+
+
+class KeyDeleteError:
+    """Stand-in for minio.deleteobjects.DeleteError."""
+
+    def __init__(self, name, code="InternalError"):
+        self.name = name
+        self.code = code
+        self.message = "We encountered an internal error. Please try again."
+        self.version_id = None
+
+
+class ScriptedMinio:
+    """Answers each remove_objects() call with the next scripted error list."""
+
+    def __init__(self, responses, journal=None):
+        self.responses = list(responses)
+        self.requests = []
+        self.journal = journal if journal is not None else []
+
+    def remove_objects(self, bucket, objects):
+        names = [obj.name for obj in objects]
+        self.requests.append(names)
+        self.journal.append(("delete", names))
+        return iter(self.responses.pop(0))
+
+
+class JournalCH(RecordingCH):
+    def __init__(self, journal, **kwargs):
+        super().__init__(**kwargs)
+        self.journal = journal
+
+    def insert(self, table, rows, column_names):
+        super().insert(table, rows, column_names)
+        if "active" in column_names:
+            self.journal.append(("tombstone", [row[0] for row in rows]))
+
+
+ROWS_ABC = [("object-a", 10, "time"), ("object-b", 20, "time"), ("object-c", 30, "time")]
+
+
+def _setup_retry(
+    s3gc_module, args_factory, monkeypatch, responses, rows=ROWS_ABC, clock=None, **overrides
+):
+    namespace = s3gc_module["do_use"].__globals__
+    journal = []
+    client = JournalCH(journal, blocks=[rows])
+    minio = ScriptedMinio(responses, journal)
+    sleeps = []
+    monkeypatch.setitem(namespace, "args", args_factory(**overrides))
+    monkeypatch.setitem(namespace, "ch_client", client)
+    monkeypatch.setitem(namespace, "ch_writer", client)
+    monkeypatch.setitem(namespace, "minio_client", minio)
+    monkeypatch.setitem(namespace, "_sleep", sleeps.append)
+    # Full jitter draws from [0, cap]; take the cap so delays are deterministic.
+    monkeypatch.setitem(namespace, "_jitter", lambda low, high: high)
+    monkeypatch.setitem(namespace, "_monotonic", clock or (lambda: 0.0))
+    return namespace, client, minio, sleeps, journal
+
+
+def _tombstoned(client):
+    return [row[0] for _, rows, columns in client.inserts if "active" in columns for row in rows]
+
+
+def test_transient_delete_errors_are_retried_for_failed_keys_only(
+    s3gc_module, args_factory, monkeypatch
+):
+    _, client, minio, sleeps, _ = _setup_retry(
+        s3gc_module, args_factory, monkeypatch, [[KeyDeleteError("object-b")], []]
+    )
+
+    s3gc_module["do_use"]()
+
+    assert minio.requests == [["object-a", "object-b", "object-c"], ["object-b"]]
+    assert _tombstoned(client) == ["object-a", "object-c", "object-b"]
+    assert sleeps == [1]
+
+
+def test_confirmed_deletes_are_checkpointed_before_a_retry(
+    s3gc_module, args_factory, monkeypatch
+):
+    """A crash or Job deadline during a retry must not lose S3-confirmed deletes."""
+    _, _, _, _, journal = _setup_retry(
+        s3gc_module, args_factory, monkeypatch, [[KeyDeleteError("object-b")], []]
+    )
+
+    s3gc_module["do_use"]()
+
+    assert journal == [
+        ("delete", ["object-a", "object-b", "object-c"]),
+        ("tombstone", ["object-a", "object-c"]),
+        ("delete", ["object-b"]),
+        ("tombstone", ["object-b"]),
+    ]
+
+
+def test_retry_backoff_is_exponential_and_bounded_by_retry_count(
+    s3gc_module, args_factory, monkeypatch
+):
+    still_failing = [KeyDeleteError("object-b")]
+    _, client, minio, sleeps, _ = _setup_retry(
+        s3gc_module,
+        args_factory,
+        monkeypatch,
+        [still_failing] * 3,
+        s3_delete_retries=2,
+    )
+
+    with pytest.raises(s3gc_module["S3DeletionError"]):
+        s3gc_module["do_use"]()
+
+    assert minio.requests == [
+        ["object-a", "object-b", "object-c"],
+        ["object-b"],
+        ["object-b"],
+    ]
+    assert sleeps == [1, 2]
+    assert _tombstoned(client) == ["object-a", "object-c"]
+
+
+def test_retry_stops_at_the_elapsed_deadline(s3gc_module, args_factory, monkeypatch):
+    """Resends hold the ClickHouse stream open, so wall time is bounded too."""
+    import itertools
+
+    times = itertools.chain([0.0], itertools.repeat(1000.0))
+    _, client, minio, sleeps, _ = _setup_retry(
+        s3gc_module,
+        args_factory,
+        monkeypatch,
+        [[KeyDeleteError("object-b")], []],
+        clock=lambda: next(times),
+    )
+
+    with pytest.raises(s3gc_module["S3DeletionError"]):
+        s3gc_module["do_use"]()
+
+    assert len(minio.requests) == 1
+    assert sleeps == []
+    assert _tombstoned(client) == ["object-a", "object-c"]
+
+
+@pytest.mark.parametrize("code", ["AccessDenied", "NoSuchBucket", None])
+def test_non_retryable_error_in_a_batch_stops_retries(
+    s3gc_module, args_factory, monkeypatch, code
+):
+    _, client, minio, sleeps, _ = _setup_retry(
+        s3gc_module,
+        args_factory,
+        monkeypatch,
+        [[KeyDeleteError("object-b"), KeyDeleteError("object-c", code=code)]],
+    )
+
+    with pytest.raises(s3gc_module["S3DeletionError"]):
+        s3gc_module["do_use"]()
+
+    assert len(minio.requests) == 1
+    assert sleeps == []
+    assert _tombstoned(client) == ["object-a"]
+
+
+@pytest.mark.parametrize("name", [None, "object-not-sent"])
+def test_uncorrelatable_delete_error_tombstones_nothing(
+    s3gc_module, args_factory, monkeypatch, name
+):
+    """A failed key whose name does not match must never be tombstoned as deleted."""
+    _, client, minio, sleeps, _ = _setup_retry(
+        s3gc_module, args_factory, monkeypatch, [[KeyDeleteError(name)]]
+    )
+
+    with pytest.raises(s3gc_module["S3DeletionError"]):
+        s3gc_module["do_use"]()
+
+    assert len(minio.requests) == 1
+    assert sleeps == []
+    assert _tombstoned(client) == []
+
+
+def test_retry_error_must_name_a_key_from_the_resent_request(
+    s3gc_module, args_factory, monkeypatch
+):
+    """object-a was already confirmed; an error naming it on the resend is ambiguous."""
+    _, client, minio, _, _ = _setup_retry(
+        s3gc_module,
+        args_factory,
+        monkeypatch,
+        [[KeyDeleteError("object-b")], [KeyDeleteError("object-a")]],
+    )
+
+    with pytest.raises(s3gc_module["S3DeletionError"]):
+        s3gc_module["do_use"]()
+
+    assert minio.requests == [["object-a", "object-b", "object-c"], ["object-b"]]
+    assert _tombstoned(client) == ["object-a", "object-c"]
+
+
+def test_delete_retries_can_be_disabled(s3gc_module, args_factory, monkeypatch):
+    _, client, minio, sleeps, _ = _setup_retry(
+        s3gc_module,
+        args_factory,
+        monkeypatch,
+        [[KeyDeleteError("object-b")], []],
+        s3_delete_retries=0,
+    )
+
+    with pytest.raises(s3gc_module["S3DeletionError"]):
+        s3gc_module["do_use"]()
+
+    assert len(minio.requests) == 1
+    assert sleeps == []
+    assert _tombstoned(client) == ["object-a", "object-c"]
+
+
+def test_negative_delete_retry_count_is_rejected_before_deleting(
+    s3gc_module, args_factory, monkeypatch
+):
+    _, _, minio, _, _ = _setup_retry(
+        s3gc_module, args_factory, monkeypatch, [], s3_delete_retries=-1
+    )
+
+    with pytest.raises(ValueError, match="--s3-delete-retries"):
+        s3gc_module["do_use"]()
+
+    assert minio.requests == []
+
+
+def test_retried_deletes_are_counted_once_in_checkpoints_and_run_log(
+    s3gc_module, args_factory, monkeypatch
+):
+    namespace, client, _, _, _ = _setup_retry(
+        s3gc_module, args_factory, monkeypatch, [[KeyDeleteError("object-b")], []]
+    )
+    monkeypatch.setitem(namespace, "run_log_enabled", True)
+    monkeypatch.setitem(namespace, "run_id", "test-run")
+    monkeypatch.setitem(namespace, "log_tname", "`aux_log`")
+
+    s3gc_module["do_use"]()
+
+    events = [
+        (row[3], row[4], row[5], row[6])
+        for table, rows, _ in client.inserts
+        if table == "`aux_log`"
+        for row in rows
+    ]
+    checkpoints = [event[2:] for event in events if event[0] == "checkpoint"]
+    assert checkpoints == [(2, 40), (3, 60)]
+    retries = [event for event in events if event[0] == "retry"]
+    assert len(retries) == 1
+    assert "InternalError" in retries[0][1]
+    finish = [event for event in events if event[0] == "finish"]
+    assert finish[0][2:] == (3, 60)
+    assert _tombstoned(client) == ["object-a", "object-c", "object-b"]
+
+
+def test_per_object_delete_path_is_not_retried(s3gc_module, args_factory, monkeypatch):
+    """GCS has no DeleteObjects; its HTTP 5xx responses are retried by urllib3."""
+    namespace, client, _, sleeps, _ = _setup_retry(
+        s3gc_module, args_factory, monkeypatch, [], use_remove_objects=False
+    )
+    calls = []
+
+    class PerObjectMinio:
+        def remove_object(self, bucket, name):
+            calls.append(name)
+            if name == "object-b":
+                raise RuntimeError("InternalError")
+
+    monkeypatch.setitem(namespace, "minio_client", PerObjectMinio())
+
+    with pytest.raises(s3gc_module["S3DeletionError"]):
+        s3gc_module["do_use"]()
+
+    assert calls == ["object-a", "object-b", "object-c"]
+    assert sleeps == []
+    assert _tombstoned(client) == ["object-a", "object-c"]
+
+
+def test_delete_retry_count_defaults_to_three(monkeypatch):
+    monkeypatch.delenv("S3GC_S3_DELETE_RETRIES", raising=False)
+    module = _load_with_env(monkeypatch)
+    assert module["args"].s3_delete_retries == 3
+
+
+def test_delete_retry_count_is_read_from_the_environment(monkeypatch):
+    module = _load_with_env(monkeypatch, S3GC_S3_DELETE_RETRIES="0")
+    assert module["args"].s3_delete_retries == 0

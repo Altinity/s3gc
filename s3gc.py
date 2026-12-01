@@ -1323,8 +1323,6 @@ def remove_objects_with_retries(batch_rows, on_confirmed):
             "retry",
             f"round {attempt} of {args.s3_delete_retries}: {len(pending)} key(s) "
             f"failed with {', '.join(codes)}",
-            objects=len(pending),
-            bytes_=sum(row[1] for row in pending),
             phase="use",
         )
         _sleep(delay)

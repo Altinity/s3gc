@@ -21,9 +21,9 @@ See `CLAUDE.md`, rule 4. Describe findings by the behavior they expose.
   `S3DeletionError` and needed a replacement Job. Confirmed deletions are now
   checkpointed before any backoff. Only the failed keys are resent, with
   exponential backoff and full jitter, for at most `--s3-delete-retries` /
-  `S3GC_S3_DELETE_RETRIES` rounds (default 3, `0` disables) and a fixed
-  20 second elapsed deadline per batch, because the ClickHouse result stream
-  is paused meanwhile. Each round writes a `retry` run-log event. Other error
+  `S3GC_S3_DELETE_RETRIES` rounds (default 3, `0` disables). No new round
+  starts past a fixed 20 second deadline per batch, because the ClickHouse
+  result stream is paused meanwhile. Each round writes a `retry` run-log event. Other error
   codes and a spent budget still fail the Job, and Job reruns stay under
   operator control. The per-object GCS path is unchanged.
 

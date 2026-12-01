@@ -145,7 +145,8 @@ mutable image tags.
 
 By default, each run writes structured events to
 `<COLLECTTABLEPREFIX><S3DISKNAME>_log` in ClickHouse. The table records phase
-starts, collect progress, deletion checkpoints, totals, warnings, and errors.
+starts, collect progress, deletion checkpoints, delete retries, totals,
+warnings, and errors.
 It outlives the Job and rotated pod logs.
 
 See the [runbook](deploy/kubernetes/README.md#durable-run-history) for the query

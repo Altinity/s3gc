@@ -79,9 +79,11 @@ A batch `DeleteObjects` request can succeed at the HTTP level and still report
 errors for individual keys. Successful keys in that response are checkpointed
 first. Keys that failed with `InternalError` are then resent alone, with
 exponential backoff and full jitter starting at 1 second, for at most
-`--s3-delete-retries` rounds and 20 seconds of elapsed retry time per batch.
-The deadline is fixed because the ClickHouse result stream is paused while
-deletion retries. Each round writes a `retry` run-log event. Any other error
+`--s3-delete-retries` rounds. No new round starts once it would end more than
+20 seconds after the first retry decision for that batch. A resend already in
+flight is bounded by the S3 timeouts and `--s3-retries` instead. The deadline
+is fixed because the ClickHouse result stream is paused while deletion
+retries. Each round writes a `retry` run-log event. Any other error
 code, a spent retry budget, or an error that does not name a key from the
 request stops the delete with `S3DeletionError`. An error that cannot be
 matched to a requested key checkpoints nothing from that response. Unresolved

@@ -25,7 +25,9 @@ See `CLAUDE.md`, rule 4. Describe findings by the behavior they expose.
   starts past a fixed 20 second deadline per batch, because the ClickHouse
   result stream is paused meanwhile. Each round writes a `retry` run-log event. Other error
   codes and a spent budget still fail the Job, and Job reruns stay under
-  operator control. The per-object GCS path is unchanged.
+  operator control. The per-object GCS path is unchanged. A retry resends the
+  key name only, with no version, size, or modification-time check, exactly
+  like the first attempt; object identity protection remains in `TODO.md`.
 
 ### Fixed
 

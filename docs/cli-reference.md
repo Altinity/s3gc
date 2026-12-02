@@ -87,7 +87,10 @@ retries. Each round writes a `retry` run-log event. Any other error
 code, a spent retry budget, or an error that does not name a key from the
 request stops the delete with `S3DeletionError`. An error that cannot be
 matched to a requested key checkpoints nothing from that response. Unresolved
-keys stay in the inventory for a replacement Job. Per-object deletion, used
+keys stay in the inventory for a replacement Job. A retry resends the key name
+only, with no version, size, or modification-time check, exactly like the first
+attempt. It adds a short window to the existing gap between collection and
+deletion but does not protect a key that another writer replaced. Per-object deletion, used
 for GCS, relies on `--s3-retries` only. The Kubernetes renderer does not set
 this option, so Jobs use the default.
 

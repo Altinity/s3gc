@@ -29,7 +29,10 @@ are implemented and validated.
   of keys replaced or reused after listing, including versioned buckets,
   metadata checks, and supported conditional operations. Document S3 API and
   compatible-provider limits, and fail closed when the requested protection
-  cannot be provided. Object age alone cannot establish safety.
+  cannot be provided. Object age alone cannot establish safety. Cover both
+  in-process resends: per-key `DeleteObjects` retries and the transport
+  reconnect in `remove_objects_reconnecting()`. Both resend by key name only,
+  as the first attempt does.
 - [ ] **Bind preview and approval to an immutable manifest.** Record the
   bucket, prefix, source coverage, snapshot time, age bounds and inclusivity,
   object counts, bytes, and cryptographic digests. Bind execution, image and

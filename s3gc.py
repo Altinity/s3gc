@@ -35,6 +35,7 @@ import urllib3
 import logging
 import datetime
 import socket
+import random
 import time
 import uuid
 
@@ -417,6 +418,14 @@ parser.add_argument(
     help="S3 HTTP retries for transient failures",
 )
 parser.add_argument(
+    "--s3-delete-retries",
+    dest="s3_delete_retries",
+    type=int,
+    default=3,
+    help="retry rounds for keys a DeleteObjects response reports as transiently "
+    "failed (InternalError); 0 disables",
+)
+parser.add_argument(
     "--chtimeout",
     "--ch-timeout",
     "--send-receive-timeout",
@@ -765,6 +774,22 @@ MINIMUM_USEAGE_HOURS = 24
 
 class S3DeletionError(RuntimeError):
     """A delete failed after successful deletions were checkpointed."""
+
+
+# DeleteObjects can answer HTTP 200 and still report per-key errors in the
+# body. urllib3 never sees those, so they are retried here: only for these
+# codes, only for keys named in the request just sent, and only within a short
+# elapsed deadline, because the anti-join result stream stays paused while we
+# wait. InternalError is what production returned; widen deliberately, with a
+# test.
+S3_DELETE_RETRYABLE_CODES = frozenset({"InternalError"})
+S3_DELETE_RETRY_BASE_SECONDS = 1
+S3_DELETE_RETRY_DEADLINE_SECONDS = 20
+
+# Indirection so tests control time and jitter without patching the stdlib.
+_sleep = time.sleep
+_jitter = random.uniform
+_monotonic = time.monotonic
 
 
 ##############################################################
@@ -1223,6 +1248,86 @@ def remove_objects_reconnecting(batch_rows):
     raise AssertionError("unreachable")
 
 
+def _delete_error_key(error):
+    return getattr(error, "object_name", None) or getattr(error, "name", None)
+
+
+def _confirmed_rows(request_rows, errors):
+    """Rows S3 confirmed deleted, or None when an error cannot be matched.
+
+    An error with no key, or naming a key we did not send in this request,
+    makes the whole response ambiguous: no row from it may be tombstoned.
+    """
+    sent = {row[0] for row in request_rows}
+    failed = {_delete_error_key(error) for error in errors}
+    if not failed <= sent:
+        return None
+    return [row for row in request_rows if row[0] not in failed]
+
+
+def remove_objects_with_retries(batch_rows, on_confirmed):
+    """Delete one batch, resending keys S3 reports as transiently failed.
+
+    on_confirmed(rows) is called with each response's confirmed deletions
+    BEFORE any backoff, so an interruption during a retry cannot lose them.
+    Returns the unresolved errors; an empty list means every key was deleted.
+    """
+    pending = batch_rows
+    attempt = 0
+    started = None
+    while True:
+        errors = remove_objects_reconnecting(pending)
+        for error in errors:
+            logger.info(f"error occurred when deleting object via remove_objects {error}")
+
+        confirmed = _confirmed_rows(pending, errors)
+        if confirmed is None:
+            logger.warning(
+                "S3 reported a delete error that names no key from the request; "
+                "nothing from this response is checkpointed and it is not retried"
+            )
+            return errors
+        if confirmed:
+            on_confirmed(confirmed)
+        if not errors:
+            return []
+
+        codes = sorted({str(getattr(error, "code", None)) for error in errors})
+        if not all(getattr(error, "code", None) in S3_DELETE_RETRYABLE_CODES for error in errors):
+            logger.info(f"S3 delete errors {codes} include a non-retryable code; not retrying")
+            return errors
+        if attempt >= args.s3_delete_retries:
+            logger.warning(
+                f"{len(errors)} key(s) still failing with {codes} after "
+                f"{attempt} retry round(s); retry budget spent"
+            )
+            return errors
+        if started is None:
+            started = _monotonic()
+        delay = _jitter(0, S3_DELETE_RETRY_BASE_SECONDS * 2**attempt)
+        if _monotonic() - started + delay > S3_DELETE_RETRY_DEADLINE_SECONDS:
+            logger.warning(
+                f"{len(errors)} key(s) still failing with {codes}; the "
+                f"{S3_DELETE_RETRY_DEADLINE_SECONDS}s retry deadline would be exceeded"
+            )
+            return errors
+
+        attempt += 1
+        failed = {_delete_error_key(error) for error in errors}
+        pending = [row for row in pending if row[0] in failed]
+        logger.warning(
+            f"retrying {len(pending)} key(s) that failed with {codes}: "
+            f"round {attempt} of {args.s3_delete_retries} after {delay:.2f}s"
+        )
+        run_log(
+            "retry",
+            f"round {attempt} of {args.s3_delete_retries}: {len(pending)} key(s) "
+            f"failed with {', '.join(codes)}",
+            phase="use",
+        )
+        _sleep(delay)
+
+
 def format_s3_list_error(exc):
     code = getattr(exc, "code", "unknown")
     message = getattr(exc, "message", str(exc))
@@ -1479,6 +1584,34 @@ def do_use():
     total_size = 0
     if not args.dryrun_flag and args.deletebatchsize < 1:
         raise ValueError("--deletebatchsize must be a positive integer")
+    if not args.dryrun_flag and args.s3_delete_retries < 0:
+        raise ValueError("--s3-delete-retries must be zero or a positive integer")
+
+    def checkpoint(rows, sample):
+        nonlocal num_removed, total_size
+        tombstones = [[row[0], row[1], row[2], False] for row in rows]
+        # ch_writer, not ch_client: the anti-join stream still holds
+        # ch_client's session. See connect_to_ch().
+        ch_writer.insert(
+            tname,
+            tombstones,
+            column_names=["objpath", "size", "last_modified", "active"],
+        )
+        num_removed += len(rows)
+        total_size += sum(row[1] for row in rows)
+        logger.info(
+            f"delete checkpoint: {num_removed} objects / {total_size} bytes removed so far"
+        )
+        # The durable twin of the checkpoint above: if the pod is gone, this
+        # row is what says how far the delete got.
+        run_log(
+            "checkpoint",
+            f"sample {sample}: {len(rows)} objects deleted in this batch",
+            objects=num_removed,
+            bytes_=total_size,
+            phase="use",
+        )
+
     for sample in range(0, args.samples):
         # Re-checked per sample, not once per run. The preflight above is a
         # point-in-time check while this loop can run for hours; a replica that
@@ -1514,24 +1647,12 @@ def do_use():
 
                 for offset in range(0, len(selected_rows), args.deletebatchsize):
                     batch_rows = selected_rows[offset : offset + args.deletebatchsize]
-                    errors = []
                     if args.use_remove_objects:
-                        errors = remove_objects_reconnecting(batch_rows)
-                        for error in errors:
-                            logger.info(f"error occurred when deleting object via remove_objects {error}")
-
-                        failed_names = {
-                            getattr(error, "object_name", None) or getattr(error, "name", None)
-                            for error in errors
-                        }
-                        if None in failed_names:
-                            # Do not tombstone any object for an uncorrelatable batch error.
-                            successful_rows = []
-                        else:
-                            successful_rows = [
-                                row for row in batch_rows if row[0] not in failed_names
-                            ]
+                        errors = remove_objects_with_retries(
+                            batch_rows, lambda rows: checkpoint(rows, sample)
+                        )
                     else:
+                        errors = []
                         successful_rows = []
                         for row in batch_rows:
                             try:
@@ -1540,32 +1661,8 @@ def do_use():
                             except Exception as error:
                                 logger.info(f"error occurred when deleting object {row[0]} via remove_object {error}")
                                 errors.append(error)
-
-                    if successful_rows:
-                        tombstones = [
-                            [row[0], row[1], row[2], False] for row in successful_rows
-                        ]
-                        # ch_writer, not ch_client: the anti-join stream above still
-                        # holds ch_client's session. See connect_to_ch().
-                        ch_writer.insert(
-                            tname,
-                            tombstones,
-                            column_names=["objpath", "size", "last_modified", "active"],
-                        )
-                        num_removed += len(successful_rows)
-                        total_size += sum(row[1] for row in successful_rows)
-                        logger.info(
-                            f"delete checkpoint: {num_removed} objects / {total_size} bytes removed so far"
-                        )
-                        # The durable twin of the checkpoint above: if the pod is
-                        # gone, this row is what says how far the delete got.
-                        run_log(
-                            "checkpoint",
-                            f"sample {sample}: {len(successful_rows)} objects deleted in this batch",
-                            objects=num_removed,
-                            bytes_=total_size,
-                            phase="use",
-                        )
+                        if successful_rows:
+                            checkpoint(successful_rows, sample)
 
                     if errors:
                         run_log(

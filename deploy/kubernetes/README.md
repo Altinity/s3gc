@@ -242,7 +242,9 @@ and the same host, scope, and inventory settings. Inspect the failure and confir
 that the approval still applies first. Do not re-collect or drop the inventory
 during recovery. A changed scope needs a new inventory, review, and approval.
 `backoffLimit: 0` prevents automatic Job reruns. Individual S3 requests can still
-retry within the running process.
+retry within the running process, including bounded retries of keys a batch
+delete reports as failed with `InternalError`. Look for `retry` events before
+the final `error` event in the run log.
 
 After a successful delete, run the verification dry-run. Do not declare the
 cleanup complete until it reports zero candidates with `USETOTAL` cleared.

@@ -11,6 +11,31 @@ See `CLAUDE.md`, rule 4. Describe findings by the behavior they expose.
 
 ## [Unreleased]
 
+### Added
+
+- Batch deletion now retries keys that a `DeleteObjects` response reports as
+  failed with `InternalError`. Two production delete attempts stopped after
+  S3 returned HTTP 200 with `InternalError` for one key, and later three keys,
+  in the response body. Neither the HTTP status retries nor the transport
+  reconnect see those per-key errors, so each attempt raised
+  `S3DeletionError` and needed a replacement Job. Confirmed deletions are now
+  checkpointed before any backoff. Only the failed keys are resent, with
+  exponential backoff and full jitter, for at most `--s3-delete-retries` /
+  `S3GC_S3_DELETE_RETRIES` rounds (default 3, `0` disables). No new round
+  starts past a fixed 20 second deadline per batch, because the ClickHouse
+  result stream is paused meanwhile. Each round writes a `retry` run-log event. Other error
+  codes and a spent budget still fail the Job, and Job reruns stay under
+  operator control. The per-object GCS path is unchanged. A retry resends the
+  key name only, with no version, size, or modification-time check, exactly
+  like the first attempt; object identity protection remains in `TODO.md`.
+
+### Fixed
+
+- A batch delete error that names a key outside the request no longer lets
+  the failed key be checkpointed as deleted. Such a response, like one whose
+  error carries no key name, now checkpoints nothing and fails the Job, so
+  the keys stay in the inventory for a replacement Job.
+
 ### Documentation
 
 - Added a complete CLI and configuration reference, including aliases,

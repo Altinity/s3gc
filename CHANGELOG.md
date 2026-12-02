@@ -11,6 +11,17 @@ See `CLAUDE.md`, rule 4. Describe findings by the behavior they expose.
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.9.0] - 2026-12-02
+
+An operational release driven by two production delete attempts that stopped
+on transient per-key S3 `InternalError` responses. Batch deletion now retries
+those keys within a short, bounded budget after checkpointing every confirmed
+deletion, and a delete response that cannot be matched to the requested keys
+no longer checkpoints a key S3 may not have deleted. The CLI and configuration
+reference is now complete.
+
 ### Added
 
 - Batch deletion now retries keys that a `DeleteObjects` response reports as
@@ -23,9 +34,9 @@ See `CLAUDE.md`, rule 4. Describe findings by the behavior they expose.
   exponential backoff and full jitter, for at most `--s3-delete-retries` /
   `S3GC_S3_DELETE_RETRIES` rounds (default 3, `0` disables). No new round
   starts past a fixed 20 second deadline per batch, because the ClickHouse
-  result stream is paused meanwhile. Each round writes a `retry` run-log event. Other error
-  codes and a spent budget still fail the Job, and Job reruns stay under
-  operator control. The per-object GCS path is unchanged. A retry resends the
+  result stream is paused meanwhile. Each round writes a `retry` run-log
+  event. Other error codes and a spent budget still fail the Job, and Job
+  reruns stay under operator control. The per-object GCS path is unchanged. A retry resends the
   key name only, with no version, size, or modification-time check, exactly
   like the first attempt; object identity protection remains in `TODO.md`.
 

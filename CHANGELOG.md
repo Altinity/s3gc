@@ -11,7 +11,15 @@ See `CLAUDE.md`, rule 4. Describe findings by the behavior they expose.
 
 ## [Unreleased]
 
-Nothing yet.
+### Documentation
+
+- Explained the difference between the collection age (`--age`,
+  `S3GC_AGE`) and the use age (`--useage`, `S3GC_USEAGE`). Operators found
+  the two settings hard to tell apart: both are hours of object age and
+  their `--help` texts were nearly identical. The CLI help now names the
+  phase each applies to, and the CLI reference has a comparison table. Only
+  the use age is a safety floor, and the Kubernetes renderer sets only that
+  one.
 
 ## [0.9.0] - 2026-12-02
 

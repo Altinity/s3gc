@@ -111,7 +111,7 @@ S3. A delete requires object-deletion permission.
 | <a id="option-collectbatchsize"></a>`--collect-batch-size`, `--collectbatchsize` | `S3GC_COLLECTBATCHSIZE` / `collectbatchsize` | `1024`. Integer listing rows considered per insert batch. Use a positive value. |
 | <a id="option-total"></a>`--collect-total`, `--total`, `--collecttotal`, `--total-num` | `S3GC_TOTAL` / `total` | none. Optional integer target for collected rows. The code subtracts whole batches and stops on exactly zero, so this is not a reliable strict limit when a batch overshoots. |
 | <a id="option-collectafter"></a>`--collect-after`, `--collectafter` | `S3GC_COLLECTAFTER` / `collectafter` | none. Optional string key passed as the listing start-after marker. Collect does not persist a resume marker. |
-| <a id="option-age"></a>`--age-hours`, `--age`, `--hours`, `--collectage`, `--collecthours` | `S3GC_AGE` / `age` | `0`. Integer hours. Collection includes listed objects whose age is at least this value. Separate from the use-phase age floor. |
+| <a id="option-age"></a>`--age-hours`, `--age`, `--hours`, `--collectage`, `--collecthours` | `S3GC_AGE` / `age` | `0`. Integer hours. Collection keeps listed objects whose age is at least this value. Optional, and not a safety check. See [Collection age and use age](#collection-age-and-use-age). |
 | <a id="option-samples"></a>`--samples` | `S3GC_SAMPLES` / `samples` | `4`. Integer number of inventory partitions and use-phase samples. Use a positive value and keep it consistent across phases for partition pruning. |
 | <a id="option-createdatabase_flag"></a>`--create-database`, `--createdatabase`. Explicit-value forms: `--create-database-flag`, `--createdatabase-flag` | `S3GC_CREATEDATABASE_FLAG` / `createdatabase_flag` | `false`. Boolean. Create the qualified inventory database during collection. A database name must be supplied. |
 | <a id="option-drop_collecttable_flag"></a>`--drop-collecttable`, `--dropcollecttable`. Explicit-value forms: `--drop-collecttable-flag`, `--dropcollecttable-flag` | `S3GC_DROP_COLLECTTABLE_FLAG` / `drop_collecttable_flag` | `false`. Boolean. Drop and recreate the inventory during collection, losing prior inventory and checkpoints. Do not use when resuming a delete. |
@@ -122,7 +122,7 @@ S3. A delete requires object-deletion permission.
 | Option and aliases | Environment / config key | Default and purpose |
 | --- | --- | --- |
 | <a id="option-dryrun_flag"></a>`--dry-run`, `--dryrun`. Explicit-value forms: `--dry-run-flag`, `--dryrun-flag`, `--dryrunflag` | `S3GC_DRYRUN_FLAG` / `dryrun_flag` | `false`. Boolean. Report candidates without deleting objects. Without `--use-collected`, collection still runs and writes the inventory. |
-| <a id="option-useage"></a>`--useage-hours`, `--useage`, `--usehours` | `S3GC_USEAGE` / `useage` | `24`. Integer hours. Use selects inventory rows older than this age. Below 24 is refused for preview and delete except with the development-only override. |
+| <a id="option-useage"></a>`--useage-hours`, `--useage`, `--usehours` | `S3GC_USEAGE` / `useage` | `24`. Integer hours. Dry-run and delete select inventory rows older than this age, measured when they run. This is the safety floor. Below 24 is refused for preview and delete except with the development-only override. See [Collection age and use age](#collection-age-and-use-age). |
 | <a id="option-useafter"></a>`--use-after`, `--useafter` | `S3GC_USEAFTER` / `useafter` | none. Optional string. Process inventory keys lexically greater than this marker. |
 | <a id="option-usetotal"></a>`--use-total`, `--usetotal` | `S3GC_USETOTAL` / `usetotal` | none. Optional integer SQL limit **per sample**, not a global run limit. A positive value can bound a trial. Unset it for a full run and verification. |
 | <a id="option-deletebatchsize"></a>`--delete-batch-size`, `--deletebatchsize` | `S3GC_DELETEBATCHSIZE` / `deletebatchsize` | `1000`. Positive integer objects per deletion/checkpoint batch. |
@@ -130,6 +130,26 @@ S3. A delete requires object-deletion permission.
 | <a id="option-use_remove_objects"></a>`--use-remove-objects`, `--useremoveobjects` | `S3GC_USE_REMOVE_OBJECTS` / `use_remove_objects` | `true`. Boolean. This option requires a value. Use batch S3 deletion when true, per-object deletion when false. The recognized GCS endpoint switches to per-object deletion automatically. |
 | <a id="option-interactive_flag"></a>`--non-interactive`, `--noninteractive`. Explicit-value forms: `--interactive-flag` | `S3GC_INTERACTIVE_FLAG` / `interactive_flag` | `true`. Boolean controls the CLI prompt. `--non-interactive` sets false. The prompt appears only when both stdin and stdout are terminals. A non-terminal run does not prompt even with the default. The Kubernetes token gate is separate. |
 | <a id="option-dev_allow_short_useage"></a>`--dev-allow-short-useage` | `S3GC_DEV_ALLOW_SHORT_USEAGE` / `dev_allow_short_useage` | `false`. Boolean. This option requires a value. Permits a use age below 24 hours for isolated development fixtures only. Never use for customer or production data. |
+
+## Collection age and use age
+
+Two options filter objects by their last-modified time. They apply at
+different steps, and only the use age is a safety check.
+
+| | `--age` (`S3GC_AGE`) | `--useage` (`S3GC_USEAGE`) |
+| --- | --- | --- |
+| Applies in | Collection, while listing object storage | Dry-run and delete, in the reference query |
+| Measured against | The collecting process's clock at listing time | ClickHouse `now()` when the query runs |
+| Default | `0`: keep every listed object | `24`. Lower values are refused except with the development-only override. |
+| Purpose | Optional. Keeps recent objects out of the inventory. | Required. Protects a part uploaded to object storage but not yet registered in `system.remote_data_paths`. |
+| Kubernetes renderer key | None. Jobs use the default. | `USEAGE_HOURS` |
+
+The use age is measured when dry-run or delete runs, not when the object was
+listed. An object collected at one hour old becomes a candidate once it is
+older than the use age. A collection age never replaces the use age. Set
+`--age` to at least `--useage` when the inventory should hold only objects
+already past the floor at listing time, so newer objects cannot become
+candidates later as they age.
 
 ## Using a collected inventory
 

@@ -53,7 +53,7 @@ Set these values in `s3gc.env` before rendering:
 | `S3BUCKET`, `S3PATH`, `S3DISKNAME` | Match the exact bucket, object prefix, and underlying disk. An empty `S3PATH` selects the bucket root. Use `gcs` for a disk named `gcs`, never a `*_cache` wrapper. |
 | `CLUSTERNAME`, `EXPECTED_REPLICAS` | Match the actual cluster and total replica count. Delete stops if the preflight result differs. |
 | `COLLECTDATABASE`, `COLLECTTABLEPREFIX` | Use the auxiliary database and a unique prefix such as `s3gc_<run>_`. Keep both unchanged during recovery. |
-| `USEAGE_HOURS` | Use 24 or more. Raise it for slow merges or long mutations. Production phases reject a lower value. |
+| `USEAGE_HOURS` | Use 24 or more. Raise it for slow merges or long mutations. Production phases reject a lower value. It sets `S3GC_USEAGE`, the dry-run and delete age floor. The renderer does not set the optional collection age `S3GC_AGE`; see [collection age and use age](../../docs/cli-reference.md#collection-age-and-use-age). |
 
 Without `COLLECTDATABASE`, the inventory uses the ClickHouse user's current
 database. That database may differ from the one you granted access to.

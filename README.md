@@ -33,6 +33,8 @@ Deleting an object is irreversible. `s3gc` preserves the following controls:
 - Set `USEAGE_HOURS` to at least 24 in the renderer, or `S3GC_USEAGE` for a
   direct run. This window protects objects uploaded before ClickHouse registers
   their paths. Shorter windows are for isolated development fixtures only.
+  `S3GC_AGE` is a different, optional collection filter; see
+  [collection age and use age](docs/cli-reference.md#collection-age-and-use-age).
 - The Kubernetes renderer requires a digest-pinned image and keeps credentials
   outside the manifest.
 

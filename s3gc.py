@@ -352,7 +352,11 @@ parser.add_argument(
     dest="age",
     type=int,
     default=0,
-    help="Process only objects older than specified number of hours",
+    help=(
+        "Collect phase only: add a listed object to the inventory only if its "
+        "last-modified time is at least this many hours old. Default 0 keeps "
+        "every object. Not a safety check; see --useage"
+    ),
 )
 parser.add_argument(
     "--useage",
@@ -362,8 +366,9 @@ parser.add_argument(
     type=int,
     default=24,
     help=(
-        "Process only already collected objects older than specified number of "
-        "hours. Minimum 24: below that a run can delete a part between its blob "
+        "Dry-run and delete phases: consider only inventory rows whose "
+        "last-modified time is more than this many hours before ClickHouse now(). "
+        "Minimum 24: below that a run can delete a part between its blob "
         "upload and its registration in system.remote_data_paths"
     ),
 )

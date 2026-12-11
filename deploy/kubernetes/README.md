@@ -93,6 +93,90 @@ Create or reuse the Kubernetes Secret named by `CREDENTIALS_SECRET`:
 | `iam` | `S3GC_CHUSER` and `S3GC_CHPASS` |
 | `aws` | `S3GC_CHUSER`, `S3GC_CHPASS`, plus a credential source available to boto3 |
 
+The Job imports the Secret's keys as environment variables, so use the exact
+`S3GC_*` names shown above. The Secret and the Job must be in the same namespace.
+For both examples below, set these values in the `s3gc.env` file passed to
+`render.py`:
+
+```dotenv
+NAMESPACE=your-job-namespace
+CREDENTIALS_SECRET=s3gc-runtime
+S3AUTH=static
+```
+
+#### Kubernetes Secret
+
+Use the ClickHouse account configured for the Job. The example uses the
+dedicated `s3gc` account described below. Keep any manifest containing real
+credential values outside the repository.
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: s3gc-runtime
+  namespace: your-job-namespace
+type: Opaque
+stringData:
+  S3GC_CHUSER: "s3gc"
+  S3GC_CHPASS: "<ClickHouse password>"
+  S3GC_S3ACCESSKEY: "<S3 access key ID>"
+  S3GC_S3SECRETKEY: "<S3 secret access key>"
+```
+
+To reuse a Kubernetes Secret, set `CREDENTIALS_SECRET` to its name and make
+sure it contains the keys for your authentication mode.
+
+#### External Secrets Operator with AWS Secrets Manager
+
+If External Secrets Operator is installed, use an `ExternalSecret` to sync
+the credentials. This example assumes an AWS Secrets Manager `SecretStore`
+named `aws-secretsmanager` in the Job's namespace. The store's AWS identity
+needs permission to read the referenced secret. Replace each `remoteRef.key`
+with the AWS secret name and each `property` with its JSON field. See the
+[AWS Secrets Manager provider guide](https://external-secrets.io/latest/provider/aws-secrets-manager/).
+
+```yaml
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: s3gc-runtime
+  namespace: your-job-namespace
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    name: aws-secretsmanager
+    kind: SecretStore
+  target:
+    name: s3gc-runtime
+    template:
+      engineVersion: v2
+      mergePolicy: Merge
+      data:
+        S3GC_CHUSER: "s3gc"
+  data:
+    - secretKey: S3GC_CHPASS
+      remoteRef:
+        key: example/s3gc/credentials
+        property: password
+    - secretKey: S3GC_S3ACCESSKEY
+      remoteRef:
+        key: example/s3gc/credentials
+        property: access_key_id
+    - secretKey: S3GC_S3SECRETKEY
+      remoteRef:
+        key: example/s3gc/credentials
+        property: secret_access_key
+```
+
+Wait for the `ExternalSecret` to report `Ready=True` before starting the Job.
+For temporary static S3 credentials, include `S3GC_S3SESSIONTOKEN` in the
+Kubernetes Secret or add a mapping for it under `spec.data`. To use workload
+identity for S3 with either example, set `S3AUTH=iam` and omit the S3 credential
+keys.
+
+#### Service account and permissions
+
 Set `SERVICE_ACCOUNT` to an existing ServiceAccount in the namespace. For `iam`,
 the platform must provide workload-identity credentials for that account.
 The Job keeps `automountServiceAccountToken: false` because it does not call the
@@ -148,8 +232,8 @@ re-check.
 
 s3gc uses its own S3 client. It does not need ClickHouse's `S3` source privilege.
 
-For `S3AUTH=static`, create the Secret from a private, shell-style credential
-file. Keep this file outside the repository, restrict it to its owner, and
+For `S3AUTH=static`, you can also create the Secret from a private, shell-style
+credential file. Keep this file outside the repository, restrict it to its owner, and
 never print or commit it. s3gc does not read `AWS_ACCESS_KEY_ID` or
 `AWS_SECRET_ACCESS_KEY` in static mode. Store those values under the s3gc
 names instead:

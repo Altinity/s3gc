@@ -400,6 +400,18 @@ parser.add_argument(
     ),
 )
 parser.add_argument(
+    "--absent-probe",
+    "--absentprobe",
+    dest="absent_probe",
+    type=int,
+    default=20,
+    help=(
+        "Per-object delete only: before deleting a sample, stat this many randomly "
+        "chosen candidates. If none exists, fail closed (likely wrong bucket or "
+        "prefix). 0 disables the probe"
+    ),
+)
+parser.add_argument(
     "--max-sample-rows",
     "--maxsamplerows",
     dest="max_sample_rows",
@@ -810,8 +822,7 @@ class S3DeletionError(RuntimeError):
 # DeleteObjects can answer HTTP 200 and still report per-key errors in the
 # body. urllib3 never sees those, so they are retried here: only for these
 # codes, only for keys named in the request just sent, and only within a short
-# elapsed deadline, because the anti-join result stream stays paused while we
-# wait. InternalError is what production returned; widen deliberately, with a
+# elapsed deadline, so one batch cannot stall the delete for long. InternalError is what production returned; widen deliberately, with a
 # test.
 S3_DELETE_RETRYABLE_CODES = frozenset({"InternalError"})
 S3_DELETE_RETRY_BASE_SECONDS = 1
@@ -835,7 +846,7 @@ _monotonic = time.monotonic
 # So the same events are appended to a ClickHouse table. Three rules, each with
 # a test, because this is bookkeeping attached to an irreversible operation:
 #
-#   1. Writes go on ch_writer, NEVER ch_client. do_use() holds ch_client's
+#   1. Writes go on ch_writer, NEVER ch_client. a streaming do_use() holds ch_client's
 #      session for the whole anti-join stream, and a second query on a held
 #      session is SESSION_IS_LOCKED (373). Same reason tombstones live there.
 #   2. A logging failure NEVER fails the run. One failure disables the run log
@@ -1111,7 +1122,7 @@ def connect_to_ch():
     # Deliberately a second connection, not a convenience.
     #
     # clickhouse-connect gives each client its own auto-generated session_id, and
-    # ClickHouse allows one query at a time per session. do_use() holds ch_client's
+    # ClickHouse allows one query at a time per session. a dry-run do_use() holds ch_client's
     # session for the whole anti-join while it consumes query_row_block_stream, and
     # insert() issues its own DESCRIBE TABLE before writing. On the shared client
     # that DESCRIBE is a second concurrent query on a held session, which the server
@@ -1622,14 +1633,57 @@ def do_use():
         raise ValueError("--s3-delete-retries must be zero or a positive integer")
     if not args.dryrun_flag and args.delete_concurrency < 1:
         raise ValueError("--delete-concurrency must be a positive integer")
+    if not args.dryrun_flag and args.absent_probe < 0:
+        raise ValueError("--absent-probe must be zero or a positive integer")
     if not args.dryrun_flag and args.max_sample_rows < 1:
         raise ValueError("--max-sample-rows must be a positive integer")
+
+    def guard_per_object_delete(rows, sample):
+        """Fail closed before a sample's first per-object delete.
+
+        NoSuchKey counts as deleted, so a Job aimed at the wrong existing
+        bucket or prefix would tombstone the whole inventory. Refuse keys
+        outside --s3path, then stat a random sample of candidates: at least one
+        must exist.
+        """
+        if args.s3path:
+            outside = [row[0] for row in rows if not row[0].startswith(args.s3path)]
+            if outside:
+                raise UserVisibleError(
+                    f"{len(outside)} candidate(s) in sample {sample} are outside --s3path "
+                    f"{args.s3path!r} (for example {outside[0]!r}); nothing was deleted. "
+                    "The inventory does not match this run's configuration"
+                )
+        if args.absent_probe < 1:
+            return
+        chosen = random.sample(rows, min(args.absent_probe, len(rows)))
+        for row in chosen:
+            try:
+                minio_client.stat_object(args.s3bucket, row[0])
+                return
+            except S3Error as error:
+                if error.code != "NoSuchKey":
+                    raise UserVisibleError(
+                        f"absent-key probe failed for sample {sample} with S3 error "
+                        f"{error.code}; nothing was deleted from it"
+                    ) from error
+            except Exception as error:
+                raise UserVisibleError(
+                    f"absent-key probe failed for sample {sample}: {error}; "
+                    "nothing was deleted from it"
+                ) from error
+        raise UserVisibleError(
+            f"none of {len(chosen)} randomly probed candidates of sample {sample} exists in "
+            f"bucket {args.s3bucket!r}; nothing was deleted. The bucket or prefix "
+            "(--s3bucket, --s3path) most likely does not match the inventory. "
+            "Pass --absent-probe 0 only if the whole sample is known to be gone"
+        )
 
     def checkpoint(rows, sample, absent=0):
         nonlocal num_removed, total_size
         tombstones = [[row[0], row[1], row[2], False] for row in rows]
-        # ch_writer, not ch_client: the anti-join stream still holds
-        # ch_client's session. See connect_to_ch().
+        # ch_writer, not ch_client: a dry-run stream may hold ch_client's
+        # session, and the writer keeps inserts off it. See connect_to_ch().
         ch_writer.insert(
             tname,
             tombstones,
@@ -1691,17 +1745,21 @@ def do_use():
         with ch_client.query_row_block_stream(antijoin) as stream:
             for block in stream:
                 for row in block:
+                    # Per row, so at most --max-sample-rows rows are ever held.
+                    if len(sample_rows) >= args.max_sample_rows:
+                        # main() records UserVisibleError in the run log.
+                        raise UserVisibleError(
+                            f"sample {sample} has more than --max-sample-rows "
+                            f"({args.max_sample_rows}) candidate objects; nothing was deleted "
+                            "from it. Re-collect with a larger --samples so each sample is "
+                            "smaller, set --usetotal to bound each pass, or raise "
+                            "--max-sample-rows if the pod has the memory"
+                        )
                     logger.debug(f"removing  {row[0]} of size {row[1]}")
                     sample_rows.append(row)
-                if len(sample_rows) > args.max_sample_rows:
-                    # main() records UserVisibleError in the run log.
-                    raise UserVisibleError(
-                        f"sample {sample} has more than --max-sample-rows "
-                        f"({args.max_sample_rows}) candidate objects; nothing was deleted "
-                        "from it. Re-collect with a larger --samples so each sample is "
-                        "smaller, set --usetotal to bound each pass, or raise "
-                        "--max-sample-rows if the pod has the memory"
-                    )
+
+        if sample_rows and not args.use_remove_objects:
+            guard_per_object_delete(sample_rows, sample)
 
         for offset in range(0, len(sample_rows), args.deletebatchsize):
             batch_rows = sample_rows[offset : offset + args.deletebatchsize]
@@ -1733,11 +1791,22 @@ def do_use():
                         return error
 
                 if args.delete_concurrency > 1:
+                    # submit() per row, not map(): if a submission fails after
+                    # some deletes ran, those confirmed rows must still be
+                    # checkpointed. Rows never submitted are not deleted.
+                    futures = []
                     with ThreadPoolExecutor(max_workers=args.delete_concurrency) as pool:
-                        outcomes = list(pool.map(remove_one, batch_rows))
+                        for row in batch_rows:
+                            try:
+                                futures.append((row, pool.submit(remove_one, row)))
+                            except Exception as error:
+                                logger.info(f"could not submit delete of {row[0]}: {error}")
+                                errors.append(error)
+                                break
+                    outcomes = [(row, future.result()) for row, future in futures]
                 else:
-                    outcomes = [remove_one(row) for row in batch_rows]
-                for row, error in zip(batch_rows, outcomes):
+                    outcomes = [(row, remove_one(row)) for row in batch_rows]
+                for row, error in outcomes:
                     if error is None or error is ABSENT:
                         successful_rows.append(row)
                         absent += error is ABSENT

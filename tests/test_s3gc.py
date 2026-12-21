@@ -80,12 +80,14 @@ def args_factory():
             "deletebatchsize": 1000,
             "delete_concurrency": 1,
             "max_sample_rows": 2000000,
+            # Probe tests opt in; most fakes have no stat_object.
+            "absent_probe": 0,
             "s3_delete_retries": 3,
             "order_by_objpath": False,
             "interactive_flag": False,
             "use_remove_objects": True,
             "s3bucket": "bucket",
-            "s3path": "data/",
+            "s3path": "",
             "chhost": "replica-0",
             "keepdata_flag": True,
             "silent_flag": True,
@@ -2958,3 +2960,172 @@ def test_absent_count_is_in_the_run_log_checkpoint(s3gc_module, args_factory, mo
     monkeypatch.setitem(namespace, "run_log", lambda *a, **k: logged.append(a))
     s3gc_module["do_use"]()
     assert any("1 already absent" in str(a[1]) for a in logged if a[0] == "checkpoint")
+
+
+# Codex review blockers: executor failure, absent probe, s3path guard, per-row bound.
+
+
+class InlineFuture:
+    def __init__(self, value):
+        self._value = value
+
+    def result(self):
+        return self._value
+
+
+def test_submission_failure_checkpoints_confirmed_rows_then_raises(
+    s3gc_module, args_factory, monkeypatch
+):
+    rows = [(f"o{i}", i, "t") for i in range(5)]
+    deleted = []
+
+    class Minio:
+        def remove_object(self, bucket, name):
+            deleted.append(name)
+
+    class FlakyPool:
+        def __init__(self, max_workers):
+            self.calls = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def submit(self, fn, *a):
+            self.calls += 1
+            if self.calls == 3:
+                raise RuntimeError("can't start new thread")
+            return InlineFuture(fn(*a))
+
+    namespace, client, _ = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, [rows], minio=Minio(),
+        use_remove_objects=False, delete_concurrency=4,
+    )
+    monkeypatch.setitem(namespace, "ThreadPoolExecutor", FlakyPool)
+    with pytest.raises(s3gc_module["S3DeletionError"]):
+        s3gc_module["do_use"]()
+
+    assert deleted == ["o0", "o1"]
+    assert [r[0] for r in client.inserts[0][1]] == ["o0", "o1"]
+
+
+class ProbeMinio:
+    def __init__(self, existing=(), stat_error=None, error_factory=None):
+        self.existing = set(existing)
+        self.stat_error = stat_error
+        self.error_factory = error_factory
+        self.stats = []
+        self.removed = []
+
+    def stat_object(self, bucket, name):
+        self.stats.append(name)
+        if self.stat_error:
+            raise self.stat_error
+        if name not in self.existing:
+            raise self.error_factory()
+        return object()
+
+    def remove_object(self, bucket, name):
+        self.removed.append(name)
+
+
+def _probe_rows(n=30):
+    return [(f"o{i}", i, "t") for i in range(n)]
+
+
+def test_all_absent_probe_fails_closed_before_any_delete(s3gc_module, args_factory, monkeypatch):
+    minio = ProbeMinio(error_factory=lambda: _no_such_key(s3gc_module))
+    _, client, _ = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, [_probe_rows()], minio=minio,
+        use_remove_objects=False, absent_probe=20, s3bucket="the-bucket", s3path="",
+    )
+    with pytest.raises(s3gc_module["UserVisibleError"]) as excinfo:
+        s3gc_module["do_use"]()
+    assert len(set(minio.stats)) == 20
+    assert minio.removed == [] and client.inserts == []
+    assert "bucket" in str(excinfo.value) and "prefix" in str(excinfo.value)
+
+
+def test_probe_with_one_existing_key_proceeds(s3gc_module, args_factory, monkeypatch):
+    rows = _probe_rows(5)
+    minio = ProbeMinio(existing={"o3"}, error_factory=lambda: _no_such_key(s3gc_module))
+    _, client, _ = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, [rows], minio=minio,
+        use_remove_objects=False, absent_probe=20,
+    )
+    s3gc_module["do_use"]()
+    assert sorted(minio.removed) == [r[0] for r in rows]
+    assert len(client.inserts[0][1]) == 5
+
+
+def test_probe_other_stat_error_fails_closed(s3gc_module, args_factory, monkeypatch):
+    minio = ProbeMinio(stat_error=RuntimeError("denied"))
+    _, client, _ = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, [_probe_rows(3)], minio=minio,
+        use_remove_objects=False, absent_probe=20,
+    )
+    with pytest.raises(s3gc_module["UserVisibleError"]):
+        s3gc_module["do_use"]()
+    assert minio.removed == [] and client.inserts == []
+
+
+def test_probe_disabled_keeps_old_behaviour(s3gc_module, args_factory, monkeypatch):
+    minio = ProbeMinio(error_factory=lambda: _no_such_key(s3gc_module))
+    _, client, _ = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, [_probe_rows(3)], minio=minio,
+        use_remove_objects=False, absent_probe=0,
+    )
+    s3gc_module["do_use"]()
+    assert minio.stats == [] and len(minio.removed) == 3
+
+
+def test_probe_is_not_used_on_the_batch_delete_path(s3gc_module, args_factory, monkeypatch):
+    class BatchMinio:
+        def remove_objects(self, bucket, objects):
+            return iter(())
+
+    _, client, _ = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, [_probe_rows(2)], minio=BatchMinio(),
+        use_remove_objects=True, absent_probe=20,
+    )
+    s3gc_module["do_use"]()
+    assert len(client.inserts) == 1
+
+
+def test_absent_probe_default_and_env(monkeypatch):
+    assert _load_with_env(monkeypatch)["args"].absent_probe == 20
+    assert _load_with_env(monkeypatch, S3GC_ABSENT_PROBE="0")["args"].absent_probe == 0
+
+
+def test_row_outside_s3path_fails_closed_on_the_per_object_path(
+    s3gc_module, args_factory, monkeypatch
+):
+    rows = [("data/a", 1, "t"), ("other/b", 2, "t")]
+    minio = ProbeMinio(existing={"data/a", "other/b"})
+    _, client, _ = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, [rows], minio=minio,
+        use_remove_objects=False, s3path="data/",
+    )
+    with pytest.raises(s3gc_module["UserVisibleError"], match="s3path"):
+        s3gc_module["do_use"]()
+    assert minio.removed == [] and client.inserts == []
+
+
+def test_sample_bound_is_checked_per_row(s3gc_module, args_factory, monkeypatch):
+    consumed = []
+
+    def block():
+        for i in range(1000):
+            consumed.append(i)
+            yield (f"o{i}", 1, "t")
+
+    _, client, journal = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, [block()],
+        use_remove_objects=False, max_sample_rows=1,
+    )
+    with pytest.raises(s3gc_module["UserVisibleError"]):
+        s3gc_module["do_use"]()
+    assert len(consumed) <= 2
+    assert not [e for e in journal if e.startswith("delete")]

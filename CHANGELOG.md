@@ -35,6 +35,27 @@ See `CLAUDE.md`, rule 4. Describe findings by the behavior they expose.
   checkpoint log and run-log message ("N already absent"). Every other error
   code still fails the batch after the confirmed rows are checkpointed.
 
+- Review hardening of the above:
+  - If starting a delete thread fails mid-batch, the deletes already
+    confirmed are still checkpointed, then `S3DeletionError` is raised. Rows
+    never submitted are neither deleted nor tombstoned.
+  - Because `NoSuchKey` counts as deleted, a Job aimed at the wrong existing
+    bucket would tombstone the whole inventory. Before a sample's first
+    per-object delete, `--absent-probe` / `S3GC_ABSENT_PROBE` (default 20, 0
+    disables) stats that many random candidates. If none exists, or a stat
+    fails with another error, the run fails before deleting from the sample.
+    Rows outside `--s3path` also fail the sample before any delete.
+  - `--max-sample-rows` is checked per row, so at most that many rows are
+    held.
+- Operational notes for drained samples:
+  - A sample is deleted only after the whole sample has been read, so the
+    reference comparison is older for early rows than with streaming. Do not
+    run delete during restores or backups.
+  - Delete batches are now sliced across the whole sample, not per stream
+    block, so a batch can span what used to be two blocks.
+  - With `S3AUTH=iam` and a delete concurrency above 1, credential refresh
+    can happen concurrently. Prefer modest concurrency.
+
 ### Added
 
 - `--delete-concurrency` / `S3GC_DELETE_CONCURRENCY` (default 1, refused below

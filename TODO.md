@@ -46,6 +46,12 @@ are implemented and validated.
   corruption, cleanup, interrupted reads, reference freshness, and non-root
   Kubernetes operation with a read-only root filesystem. Also consider a
   freshness bound: a drained sample can be deleted hours after its anti-join ran.
+- [ ] **Tolerate a missing key on per-object delete (GCS).** GCS answers
+  DELETE of a missing key with `NoSuchKey` (AWS: 204), so a resume after a
+  deleted-but-not-checkpointed per-object batch fails. Tolerating it safely
+  needs the inventory bound to its bucket, endpoint and prefix (see the
+  manifest item). Without that binding, a Job aimed at the wrong existing
+  bucket would tombstone the whole inventory.
 - [ ] **Reconcile interrupted deletion safely.** Distinguish confirmed S3
   successes, per-key failures, unknown in-flight outcomes, and persisted
   tombstones. Define idempotent resume across an S3 success followed by a

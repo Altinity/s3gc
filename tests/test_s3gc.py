@@ -80,7 +80,6 @@ def args_factory():
             "deletebatchsize": 1000,
             "delete_concurrency": 1,
             "max_sample_rows": 2000000,
-            "treat_missing_as_deleted": False,
             "s3_delete_retries": 3,
             "order_by_objpath": False,
             "interactive_flag": False,
@@ -2884,83 +2883,39 @@ def test_renderer_rejects_invalid_delete_limits(tmp_path, key, value):
     assert f"{key} must be a positive integer when set" in result.stderr
 
 
-# Criterion E: GCS answers DELETE of a missing key with S3Error NoSuchKey
-# (AWS returns 204). On the per-object path that is a successful delete.
+# A missing key is a failure on the per-object path, as in v0.9.0. GCS answers
+# DELETE of a missing key with S3Error NoSuchKey (AWS returns 204). Tolerating
+# it safely needs the inventory bound to its bucket (see TODO.md).
 
 
-def _no_such_key(s3gc_module, code="NoSuchKey"):
+def _s3_error(s3gc_module, code):
     return s3gc_module["S3Error"](None, code, "gone", "res", "req", "host")
 
 
-class AbsentMinio:
-    def __init__(self, absent, real_errors=(), error=None):
-        self.absent = set(absent)
-        self.real_errors = set(real_errors)
+class MissingKeyMinio:
+    def __init__(self, missing, error):
+        self.missing = set(missing)
         self.error = error
 
     def remove_object(self, bucket, name):
-        if name in self.absent:
+        if name in self.missing:
             raise self.error
-        if name in self.real_errors:
-            raise RuntimeError("boom")
 
 
 @pytest.mark.parametrize("concurrency", [1, 3])
-def test_no_such_key_counts_as_deleted(s3gc_module, args_factory, monkeypatch, caplog, concurrency):
-    rows = [("o0", 1, "t"), ("o1", 2, "t"), ("o2", 3, "t")]
-    minio = AbsentMinio({"o1"}, error=_no_such_key(s3gc_module))
-    _, client, _ = _journal_setup(
-        s3gc_module, args_factory, monkeypatch, [rows], minio=minio,
-        use_remove_objects=False, delete_concurrency=concurrency,
-        treat_missing_as_deleted=True,
-    )
-    with caplog.at_level("INFO", logger="s3gc_test"):
-        s3gc_module["do_use"]()
-
-    assert sorted(r[0] for r in client.inserts[0][1]) == ["o0", "o1", "o2"]
-    assert "already absent" in caplog.text
-    assert "1 already absent" in caplog.text
-
-
-@pytest.mark.parametrize("concurrency", [1, 3])
-def test_no_such_key_with_a_real_error_still_raises(
-    s3gc_module, args_factory, monkeypatch, concurrency
+@pytest.mark.parametrize("code", ["NoSuchKey", "AccessDenied"])
+def test_s3_errors_including_no_such_key_fail_the_batch(
+    s3gc_module, args_factory, monkeypatch, concurrency, code
 ):
     rows = [("o0", 1, "t"), ("o1", 2, "t"), ("o2", 3, "t")]
-    minio = AbsentMinio({"o1"}, real_errors={"o2"}, error=_no_such_key(s3gc_module))
+    minio = MissingKeyMinio({"o1"}, _s3_error(s3gc_module, code))
     _, client, _ = _journal_setup(
         s3gc_module, args_factory, monkeypatch, [rows], minio=minio,
         use_remove_objects=False, delete_concurrency=concurrency,
-        treat_missing_as_deleted=True,
     )
     with pytest.raises(s3gc_module["S3DeletionError"]):
         s3gc_module["do_use"]()
-    assert sorted(r[0] for r in client.inserts[0][1]) == ["o0", "o1"]
-
-
-@pytest.mark.parametrize("code", ["AccessDenied", "InternalError"])
-def test_other_s3_errors_are_still_failures(s3gc_module, args_factory, monkeypatch, code):
-    minio = AbsentMinio({"o0"}, error=_no_such_key(s3gc_module, code))
-    _, client, _ = _journal_setup(
-        s3gc_module, args_factory, monkeypatch, [[("o0", 1, "t")]], minio=minio,
-        use_remove_objects=False, treat_missing_as_deleted=True,
-    )
-    with pytest.raises(s3gc_module["S3DeletionError"]):
-        s3gc_module["do_use"]()
-    assert client.inserts == []
-
-
-def test_absent_count_is_in_the_run_log_checkpoint(s3gc_module, args_factory, monkeypatch):
-    rows = [("o0", 1, "t"), ("o1", 2, "t")]
-    namespace, _, _ = _journal_setup(
-        s3gc_module, args_factory, monkeypatch, [rows],
-        minio=AbsentMinio({"o1"}, error=_no_such_key(s3gc_module)),
-        use_remove_objects=False, treat_missing_as_deleted=True,
-    )
-    logged = []
-    monkeypatch.setitem(namespace, "run_log", lambda *a, **k: logged.append(a))
-    s3gc_module["do_use"]()
-    assert any("1 already absent" in str(a[1]) for a in logged if a[0] == "checkpoint")
+    assert sorted(r[0] for r in client.inserts[0][1]) == ["o0", "o2"]
 
 
 # Codex review blockers: thread-start failure, s3path guard, per-row bound.
@@ -2981,16 +2936,21 @@ class RecordingMinio:
 def test_thread_start_failure_checkpoints_only_what_the_started_worker_deleted(
     s3gc_module, args_factory, monkeypatch
 ):
+    """Scheduling-independent: the second start fails only after the first
+    worker has claimed its row, and the worker finishes only after the failure.
+    """
     import threading
 
     rows = [(f"o{i}", i, "t") for i in range(5)]
-    gate = threading.Event()
+    claimed = threading.Event()  # set inside the first worker's delete
+    start_failed = threading.Event()
     deleted = []
 
     class Minio:
         def remove_object(self, bucket, name):
-            gate.wait(5)  # hold the first worker until the second start failed
             deleted.append(name)
+            claimed.set()
+            assert start_failed.wait(5)
 
     class FlakyThread(threading.Thread):
         starts = 0
@@ -2998,12 +2958,10 @@ def test_thread_start_failure_checkpoints_only_what_the_started_worker_deleted(
         def start(self):
             FlakyThread.starts += 1
             if FlakyThread.starts == 2:
+                assert claimed.wait(5)
+                start_failed.set()
                 raise RuntimeError("can't start new thread")
             super().start()
-
-        def join(self, timeout=None):
-            gate.set()
-            super().join(timeout)
 
     namespace, client, _ = _journal_setup(
         s3gc_module, args_factory, monkeypatch, [rows], minio=Minio(),
@@ -3013,27 +2971,9 @@ def test_thread_start_failure_checkpoints_only_what_the_started_worker_deleted(
     with pytest.raises(s3gc_module["S3DeletionError"]):
         s3gc_module["do_use"]()
 
+    # The worker claimed one row before stop was set, and takes no more after.
     assert deleted == ["o0"]
-    assert [r[0] for r in client.inserts[0][1]] == ["o0"]
-
-
-def test_default_missing_key_is_a_failure(s3gc_module, args_factory, monkeypatch):
-    minio = AbsentMinio({"o1"}, error=_no_such_key(s3gc_module))
-    _, client, _ = _journal_setup(
-        s3gc_module, args_factory, monkeypatch, [[("o0", 1, "t"), ("o1", 2, "t")]],
-        minio=minio, use_remove_objects=False,
-    )
-    with pytest.raises(s3gc_module["S3DeletionError"]):
-        s3gc_module["do_use"]()
-    assert [r[0] for r in client.inserts[0][1]] == ["o0"]
-
-
-def test_treat_missing_as_deleted_defaults_off_and_reads_env(monkeypatch):
-    assert _load_with_env(monkeypatch)["args"].treat_missing_as_deleted is False
-    module = _load_with_env(monkeypatch, S3GC_TREAT_MISSING_AS_DELETED="true")
-    assert module["args"].treat_missing_as_deleted is True
-    module = _load_with_env(monkeypatch, S3GC_TREAT_MISSING_AS_DELETED="false")
-    assert module["args"].treat_missing_as_deleted is False
+    assert [r[0] for r in client.inserts[0][1]] == deleted
 
 
 @pytest.mark.parametrize("batch_path", [True, False])
@@ -3049,23 +2989,6 @@ def test_row_outside_s3path_fails_closed_on_both_delete_paths(
     with pytest.raises(s3gc_module["UserVisibleError"], match="s3path"):
         s3gc_module["do_use"]()
     assert minio.removed == [] and client.inserts == []
-
-
-@pytest.mark.parametrize("value", ["", "maybe"])
-def test_renderer_treat_missing_as_deleted(tmp_path, value):
-    result = _render(tmp_path, extra=f"\nTREAT_MISSING_AS_DELETED={value}\n")
-    if value == "":
-        assert result.returncode == 0
-        assert "S3GC_TREAT_MISSING_AS_DELETED" not in result.stdout
-    else:
-        assert result.returncode == 64
-        assert "TREAT_MISSING_AS_DELETED must be true or false" in result.stderr
-
-
-def test_renderer_keeps_treat_missing_as_deleted(tmp_path):
-    result = _render(tmp_path, extra="\nTREAT_MISSING_AS_DELETED=true\n")
-    assert result.returncode == 0
-    assert "S3GC_TREAT_MISSING_AS_DELETED" in result.stdout and '"true"' in result.stdout
 
 
 def test_sample_bound_is_checked_per_row(s3gc_module, args_factory, monkeypatch):

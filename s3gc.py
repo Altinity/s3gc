@@ -401,18 +401,6 @@ parser.add_argument(
     ),
 )
 parser.add_argument(
-    "--treat-missing-as-deleted",
-    "--treatmissingasdeleted",
-    dest="treat_missing_as_deleted",
-    type=coerce_bool,
-    default=False,
-    help=(
-        "Per-object delete only: count a NoSuchKey answer (GCS's reply to deleting a "
-        "missing key) as deleted. Use only to resume against the same approved "
-        "bucket, prefix and inventory; it cannot detect a wrong bucket"
-    ),
-)
-parser.add_argument(
     "--max-sample-rows",
     "--maxsamplerows",
     dest="max_sample_rows",
@@ -634,7 +622,6 @@ BOOLEAN_DESTS = (
     "runlog_flag",
     "dev_allow_short_useage",
     "use_remove_objects",
-    "treat_missing_as_deleted",
     "keepdata_flag",
     "collectonly_flag",
     "usecollected_flag",
@@ -814,7 +801,6 @@ ch_writer = None
 MINIMUM_USEAGE_HOURS = 24
 
 
-ABSENT = object()  # sentinel: per-object delete found the key already gone
 NOT_RUN = object()  # sentinel: a delete was never started for this row
 
 
@@ -1651,7 +1637,7 @@ def do_use():
                 "The inventory does not match this run's configuration"
             )
 
-    def checkpoint(rows, sample, absent=0):
+    def checkpoint(rows, sample):
         nonlocal num_removed, total_size
         tombstones = [[row[0], row[1], row[2], False] for row in rows]
         # ch_writer, not ch_client: a dry-run stream may hold ch_client's
@@ -1665,14 +1651,12 @@ def do_use():
         total_size += sum(row[1] for row in rows)
         logger.info(
             f"delete checkpoint: {num_removed} objects / {total_size} bytes removed so far"
-            + (f" ({absent} already absent in this batch)" if absent else "")
         )
         # The durable twin of the checkpoint above: if the pod is gone, this
         # row is what says how far the delete got.
         run_log(
             "checkpoint",
-            f"sample {sample}: {len(rows)} objects deleted in this batch"
-            + (f" ({absent} already absent)" if absent else ""),
+            f"sample {sample}: {len(rows)} objects deleted in this batch",
             objects=num_removed,
             bytes_=total_size,
             phase="use",
@@ -1742,22 +1726,10 @@ def do_use():
                 errors = []
                 successful_rows = []
 
-                absent = 0
-
                 def remove_one(row):
                     try:
                         minio_client.remove_object(args.s3bucket, row[0])
                         return None
-                    except S3Error as error:
-                        # GCS answers DELETE of a missing key with NoSuchKey
-                        # where AWS returns 204. Only with the explicit opt-in
-                        # is that a success: it cannot tell a resumed batch
-                        # from a wrong bucket. Any other code is a failure.
-                        if error.code == "NoSuchKey" and args.treat_missing_as_deleted:
-                            logger.info(f"object {row[0]} already absent (NoSuchKey), counting as deleted")
-                            return ABSENT
-                        logger.info(f"error occurred when deleting object {row[0]} via remove_object {error}")
-                        return error
                     except Exception as error:
                         logger.info(f"error occurred when deleting object {row[0]} via remove_object {error}")
                         return error
@@ -1803,13 +1775,12 @@ def do_use():
                 else:
                     outcomes = [(row, remove_one(row)) for row in batch_rows]
                 for row, error in outcomes:
-                    if error is None or error is ABSENT:
+                    if error is None:
                         successful_rows.append(row)
-                        absent += error is ABSENT
                     else:
                         errors.append(error)
                 if successful_rows:
-                    checkpoint(successful_rows, sample, absent)
+                    checkpoint(successful_rows, sample)
 
             if errors:
                 run_log(

@@ -47,21 +47,17 @@ See `CLAUDE.md`, rule 4. Describe findings by the behavior they expose.
 
 ### Added
 
-- `--treat-missing-as-deleted` / `S3GC_TREAT_MISSING_AS_DELETED` (default
-  false) and the optional renderer key `TREAT_MISSING_AS_DELETED`. GCS answers
-  DELETE of a missing key with `S3Error` code `NoSuchKey`, where AWS S3 returns
-  204. By default that stays a failure on the per-object path, as in v0.9.0.
-  With the flag, the row is tombstoned, logged at INFO as already absent, and
-  counted in the checkpoint log and run-log message ("N already absent"). Use
-  it only to resume against the same approved bucket, prefix and inventory:
-  it cannot detect a wrong bucket. Every other error code still fails the
-  batch after the confirmed rows are checkpointed.
-
 - `--delete-concurrency` / `S3GC_DELETE_CONCURRENCY` (default 1, refused below
-  1): per-object deletion (GCS, or `--use-remove-objects false`) runs in a
-  thread pool within each batch. Confirmed deletes are still checkpointed once
+  1): per-object deletion (GCS, or `--use-remove-objects false`) runs on
+  worker threads within each batch. Confirmed deletes are still checkpointed once
   per batch, and any failure still raises `S3DeletionError` afterwards. The
-  S3 connection pool is sized to match. Batch `remove_objects` is unchanged.
+  S3 connection pool is sized to match. The batch
+  `remove_objects` retry helper is unchanged, but batches are now sliced
+  across the drained sample. Request membership and checkpoint grouping
+  therefore differ from v0.9.0: a key from a later stream block can share a
+  request with an earlier failing key.
+- GCS answers DELETE of a missing key with `NoSuchKey` (AWS: 204). The
+  per-object path still treats that as a failure, as in v0.9.0. See `TODO.md`.
 - Optional `DELETE_CONCURRENCY` and `MAX_SAMPLE_ROWS` keys in the Kubernetes
   renderer, template and `example.env`. Both validate as positive integers and
   render no variable when empty.

@@ -365,10 +365,6 @@ A sample is deleted only after it is fully read, so its reference comparison is
 older for early rows than with streaming. Do not run delete during restores or
 backups. Every candidate must start with the configured `S3PATH`, or the sample
 fails before any delete.
-`TREAT_MISSING_AS_DELETED` is optional (`true` or `false`, default false). On
-GCS, a delete of a missing key fails the batch by default. Set it to `true` only
-to resume against the same approved bucket, prefix and inventory. It cannot
-detect a wrong bucket.
 The renderer omits these variables when they are empty. `RUNLOG` defaults
 to `true`. Set it to `false` only when stdout is an adequate operational record.
 

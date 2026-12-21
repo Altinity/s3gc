@@ -1633,7 +1633,7 @@ def do_use():
         if outside:
             raise UserVisibleError(
                 f"{len(outside)} candidate(s) in sample {sample} are outside --s3path "
-                f"{args.s3path!r} (for example {outside[0]!r}); nothing was deleted. "
+                f"{args.s3path!r} (for example {outside[0]!r}); nothing was deleted from this sample. "
                 "The inventory does not match this run's configuration"
             )
 
@@ -1707,7 +1707,7 @@ def do_use():
                         raise UserVisibleError(
                             f"sample {sample} has more than --max-sample-rows "
                             f"({args.max_sample_rows}) candidate objects; nothing was deleted "
-                            "from it. Re-collect with a larger --samples so each sample is "
+                            "from this sample. Re-collect with a larger --samples so each sample is "
                             "smaller, set --usetotal to bound each pass, or raise "
                             "--max-sample-rows if the pod has the memory"
                         )

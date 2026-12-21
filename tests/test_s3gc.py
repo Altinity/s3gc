@@ -2704,6 +2704,7 @@ def test_oversized_sample_fails_closed_before_any_delete(
 
     message = str(excinfo.value)
     assert "--samples" in message and "--usetotal" in message and "--max-sample-rows" in message
+    assert "nothing was deleted from this sample" in message
     assert not [e for e in journal if e.startswith("delete")]
     assert client.inserts == []
     assert journal[-1] == "close"
@@ -2990,7 +2991,7 @@ def test_row_outside_s3path_fails_closed_on_both_delete_paths(
         s3gc_module, args_factory, monkeypatch, [rows], minio=minio,
         use_remove_objects=batch_path, s3path="data/",
     )
-    with pytest.raises(s3gc_module["UserVisibleError"], match="s3path"):
+    with pytest.raises(s3gc_module["UserVisibleError"], match="s3path.*nothing was deleted from this sample"):
         s3gc_module["do_use"]()
     assert minio.removed == [] and client.inserts == []
 
@@ -3011,3 +3012,38 @@ def test_sample_bound_is_checked_per_row(s3gc_module, args_factory, monkeypatch)
         s3gc_module["do_use"]()
     assert len(consumed) <= 2
     assert not [e for e in journal if e.startswith("delete")]
+
+
+@pytest.mark.parametrize("batch_path", [True, False])
+def test_stream_failure_mid_drain_deletes_and_tombstones_nothing(
+    s3gc_module, args_factory, monkeypatch, batch_path
+):
+    class ConnectionDropped(RuntimeError):
+        pass
+
+    def dropping_block_stream():
+        yield [("a", 1, "t"), ("b", 2, "t")]
+        raise ConnectionDropped("stream aborted")
+
+    class DroppingCH(FakeCH):
+        def query_row_block_stream(self, query):
+            class Stream:
+                def __enter__(self):
+                    return dropping_block_stream()
+
+                def __exit__(self, *exc):
+                    return False
+
+            return Stream()
+
+    minio = RecordingMinio()
+    client = DroppingCH()
+    namespace = s3gc_module["do_use"].__globals__
+    monkeypatch.setitem(namespace, "args", args_factory(use_remove_objects=batch_path))
+    monkeypatch.setitem(namespace, "ch_client", client)
+    monkeypatch.setitem(namespace, "ch_writer", client)
+    monkeypatch.setitem(namespace, "minio_client", minio)
+
+    with pytest.raises(ConnectionDropped):
+        s3gc_module["do_use"]()
+    assert minio.removed == [] and client.inserts == []

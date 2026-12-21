@@ -17,7 +17,8 @@ It is possible to split these stages or do everything at one go.
 from argparse import Namespace
 import os
 import sys
-from concurrent.futures import ThreadPoolExecutor
+import queue
+from threading import Event, Thread
 from io import StringIO
 from minio import Minio
 from minio.deleteobjects import DeleteObject
@@ -400,15 +401,15 @@ parser.add_argument(
     ),
 )
 parser.add_argument(
-    "--absent-probe",
-    "--absentprobe",
-    dest="absent_probe",
-    type=int,
-    default=20,
+    "--treat-missing-as-deleted",
+    "--treatmissingasdeleted",
+    dest="treat_missing_as_deleted",
+    type=coerce_bool,
+    default=False,
     help=(
-        "Per-object delete only: before deleting a sample, stat this many randomly "
-        "chosen candidates. If none exists, fail closed (likely wrong bucket or "
-        "prefix). 0 disables the probe"
+        "Per-object delete only: count a NoSuchKey answer (GCS's reply to deleting a "
+        "missing key) as deleted. Use only to resume against the same approved "
+        "bucket, prefix and inventory; it cannot detect a wrong bucket"
     ),
 )
 parser.add_argument(
@@ -633,6 +634,7 @@ BOOLEAN_DESTS = (
     "runlog_flag",
     "dev_allow_short_useage",
     "use_remove_objects",
+    "treat_missing_as_deleted",
     "keepdata_flag",
     "collectonly_flag",
     "usecollected_flag",
@@ -813,6 +815,7 @@ MINIMUM_USEAGE_HOURS = 24
 
 
 ABSENT = object()  # sentinel: per-object delete found the key already gone
+NOT_RUN = object()  # sentinel: a delete was never started for this row
 
 
 class S3DeletionError(RuntimeError):
@@ -1633,51 +1636,20 @@ def do_use():
         raise ValueError("--s3-delete-retries must be zero or a positive integer")
     if not args.dryrun_flag and args.delete_concurrency < 1:
         raise ValueError("--delete-concurrency must be a positive integer")
-    if not args.dryrun_flag and args.absent_probe < 0:
-        raise ValueError("--absent-probe must be zero or a positive integer")
     if not args.dryrun_flag and args.max_sample_rows < 1:
         raise ValueError("--max-sample-rows must be a positive integer")
 
-    def guard_per_object_delete(rows, sample):
-        """Fail closed before a sample's first per-object delete.
-
-        NoSuchKey counts as deleted, so a Job aimed at the wrong existing
-        bucket or prefix would tombstone the whole inventory. Refuse keys
-        outside --s3path, then stat a random sample of candidates: at least one
-        must exist.
-        """
-        if args.s3path:
-            outside = [row[0] for row in rows if not row[0].startswith(args.s3path)]
-            if outside:
-                raise UserVisibleError(
-                    f"{len(outside)} candidate(s) in sample {sample} are outside --s3path "
-                    f"{args.s3path!r} (for example {outside[0]!r}); nothing was deleted. "
-                    "The inventory does not match this run's configuration"
-                )
-        if args.absent_probe < 1:
+    def guard_s3path(rows, sample):
+        """Fail closed before a sample's first delete if a key is outside --s3path."""
+        if not args.s3path:
             return
-        chosen = random.sample(rows, min(args.absent_probe, len(rows)))
-        for row in chosen:
-            try:
-                minio_client.stat_object(args.s3bucket, row[0])
-                return
-            except S3Error as error:
-                if error.code != "NoSuchKey":
-                    raise UserVisibleError(
-                        f"absent-key probe failed for sample {sample} with S3 error "
-                        f"{error.code}; nothing was deleted from it"
-                    ) from error
-            except Exception as error:
-                raise UserVisibleError(
-                    f"absent-key probe failed for sample {sample}: {error}; "
-                    "nothing was deleted from it"
-                ) from error
-        raise UserVisibleError(
-            f"none of {len(chosen)} randomly probed candidates of sample {sample} exists in "
-            f"bucket {args.s3bucket!r}; nothing was deleted. The bucket or prefix "
-            "(--s3bucket, --s3path) most likely does not match the inventory. "
-            "Pass --absent-probe 0 only if the whole sample is known to be gone"
-        )
+        outside = [row[0] for row in rows if not row[0].startswith(args.s3path)]
+        if outside:
+            raise UserVisibleError(
+                f"{len(outside)} candidate(s) in sample {sample} are outside --s3path "
+                f"{args.s3path!r} (for example {outside[0]!r}); nothing was deleted. "
+                "The inventory does not match this run's configuration"
+            )
 
     def checkpoint(rows, sample, absent=0):
         nonlocal num_removed, total_size
@@ -1758,8 +1730,7 @@ def do_use():
                     logger.debug(f"removing  {row[0]} of size {row[1]}")
                     sample_rows.append(row)
 
-        if sample_rows and not args.use_remove_objects:
-            guard_per_object_delete(sample_rows, sample)
+        guard_s3path(sample_rows, sample)
 
         for offset in range(0, len(sample_rows), args.deletebatchsize):
             batch_rows = sample_rows[offset : offset + args.deletebatchsize]
@@ -1779,9 +1750,10 @@ def do_use():
                         return None
                     except S3Error as error:
                         # GCS answers DELETE of a missing key with NoSuchKey
-                        # where AWS returns 204. The goal state holds, so it
-                        # is a success; any other code is a failure.
-                        if error.code == "NoSuchKey":
+                        # where AWS returns 204. Only with the explicit opt-in
+                        # is that a success: it cannot tell a resumed batch
+                        # from a wrong bucket. Any other code is a failure.
+                        if error.code == "NoSuchKey" and args.treat_missing_as_deleted:
                             logger.info(f"object {row[0]} already absent (NoSuchKey), counting as deleted")
                             return ABSENT
                         logger.info(f"error occurred when deleting object {row[0]} via remove_object {error}")
@@ -1791,19 +1763,43 @@ def do_use():
                         return error
 
                 if args.delete_concurrency > 1:
-                    # submit() per row, not map(): if a submission fails after
-                    # some deletes ran, those confirmed rows must still be
-                    # checkpointed. Rows never submitted are not deleted.
-                    futures = []
-                    with ThreadPoolExecutor(max_workers=args.delete_concurrency) as pool:
-                        for row in batch_rows:
+                    # Explicit worker threads, one result slot per row. If a
+                    # thread cannot start, the workers already running finish
+                    # their current row and take no more; rows never run are
+                    # neither deleted nor tombstoned, and confirmed ones are
+                    # still checkpointed below.
+                    results = [NOT_RUN] * len(batch_rows)
+                    pending = queue.Queue()
+                    for index in range(len(batch_rows)):
+                        pending.put(index)
+                    stop = Event()
+
+                    def worker():
+                        while not stop.is_set():
                             try:
-                                futures.append((row, pool.submit(remove_one, row)))
-                            except Exception as error:
-                                logger.info(f"could not submit delete of {row[0]}: {error}")
-                                errors.append(error)
-                                break
-                    outcomes = [(row, future.result()) for row, future in futures]
+                                index = pending.get_nowait()
+                            except queue.Empty:
+                                return
+                            results[index] = remove_one(batch_rows[index])
+
+                    started = []
+                    for _ in range(min(args.delete_concurrency, len(batch_rows))):
+                        thread = Thread(target=worker, daemon=True)
+                        try:
+                            thread.start()
+                        except Exception as error:
+                            stop.set()
+                            logger.info(f"could not start a delete thread: {error}")
+                            errors.append(error)
+                            break
+                        started.append(thread)
+                    for thread in started:
+                        thread.join()
+                    outcomes = [
+                        (row, result)
+                        for row, result in zip(batch_rows, results)
+                        if result is not NOT_RUN
+                    ]
                 else:
                     outcomes = [(row, remove_one(row)) for row in batch_rows]
                 for row, error in outcomes:

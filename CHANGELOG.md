@@ -26,27 +26,16 @@ See `CLAUDE.md`, rule 4. Describe findings by the behavior they expose.
   `--usetotal`. Dry-run still streams. Checkpoints, per-sample preflight and
   tombstone writes are unchanged.
 
-- Per-object deletion (GCS, or `--use-remove-objects false`) now treats an
-  `S3Error` with code `NoSuchKey` as a successful delete. GCS answers DELETE
-  of a missing key with that error, where AWS S3 returns 204. An object
-  ClickHouse removed after collect, or a resume after a batch that was
-  deleted but not checkpointed, otherwise failed the delete Job every time.
-  The row is tombstoned, logged at INFO as already absent, and counted in the
-  checkpoint log and run-log message ("N already absent"). Every other error
-  code still fails the batch after the confirmed rows are checkpointed.
-
 - Review hardening of the above:
   - If starting a delete thread fails mid-batch, the deletes already
     confirmed are still checkpointed, then `S3DeletionError` is raised. Rows
-    never submitted are neither deleted nor tombstoned.
-  - Because `NoSuchKey` counts as deleted, a Job aimed at the wrong existing
-    bucket would tombstone the whole inventory. Before a sample's first
-    per-object delete, `--absent-probe` / `S3GC_ABSENT_PROBE` (default 20, 0
-    disables) stats that many random candidates. If none exists, or a stat
-    fails with another error, the run fails before deleting from the sample.
-    Rows outside `--s3path` also fail the sample before any delete.
-  - `--max-sample-rows` is checked per row, so at most that many rows are
-    held.
+    never started are neither deleted nor tombstoned. Concurrent deletes use
+    explicit worker threads with one result slot per row.
+  - Every row must start with `--s3path` (when set), on both delete paths,
+    or the sample fails before any delete.
+  - `--max-sample-rows` is checked per row, so at most that many candidate
+    rows are held. The driver also materializes each incoming block (about
+    `max_block_size` rows), so it does not cap all memory.
 - Operational notes for drained samples:
   - A sample is deleted only after the whole sample has been read, so the
     reference comparison is older for early rows than with streaming. Do not
@@ -57,6 +46,16 @@ See `CLAUDE.md`, rule 4. Describe findings by the behavior they expose.
     can happen concurrently. Prefer modest concurrency.
 
 ### Added
+
+- `--treat-missing-as-deleted` / `S3GC_TREAT_MISSING_AS_DELETED` (default
+  false) and the optional renderer key `TREAT_MISSING_AS_DELETED`. GCS answers
+  DELETE of a missing key with `S3Error` code `NoSuchKey`, where AWS S3 returns
+  204. By default that stays a failure on the per-object path, as in v0.9.0.
+  With the flag, the row is tombstoned, logged at INFO as already absent, and
+  counted in the checkpoint log and run-log message ("N already absent"). Use
+  it only to resume against the same approved bucket, prefix and inventory:
+  it cannot detect a wrong bucket. Every other error code still fails the
+  batch after the confirmed rows are checkpointed.
 
 - `--delete-concurrency` / `S3GC_DELETE_CONCURRENCY` (default 1, refused below
   1): per-object deletion (GCS, or `--use-remove-objects false`) runs in a

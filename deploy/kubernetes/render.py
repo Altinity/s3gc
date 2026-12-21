@@ -56,6 +56,7 @@ OPTIONAL = {
     "COLLECTDATABASE": "",
     "DELETE_CONCURRENCY": "",
     "MAX_SAMPLE_ROWS": "",
+    "TREAT_MISSING_AS_DELETED": "",
 }
 # Environment variables dropped from the manifest when they render empty.
 OPTIONAL_ENV = (
@@ -63,6 +64,7 @@ OPTIONAL_ENV = (
     "S3GC_COLLECTDATABASE",
     "S3GC_DELETE_CONCURRENCY",
     "S3GC_MAX_SAMPLE_ROWS",
+    "S3GC_TREAT_MISSING_AS_DELETED",
 )
 JOB_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 
@@ -131,6 +133,8 @@ def validate(values: dict[str, str]) -> None:
         not values["USETOTAL"].isdigit() or int(values["USETOTAL"]) < 1
     ):
         raise ValueError("USETOTAL must be a positive integer when set")
+    if values["TREAT_MISSING_AS_DELETED"] not in {"", "true", "false"}:
+        raise ValueError("TREAT_MISSING_AS_DELETED must be true or false")
     for optional_int in ("DELETE_CONCURRENCY", "MAX_SAMPLE_ROWS"):
         if values[optional_int] and (
             not values[optional_int].isdigit() or int(values[optional_int]) < 1

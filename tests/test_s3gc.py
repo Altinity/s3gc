@@ -78,6 +78,8 @@ def args_factory():
             "usetotal": None,
             "samples": 1,
             "deletebatchsize": 1000,
+            "delete_concurrency": 1,
+            "max_sample_rows": 2000000,
             "s3_delete_retries": 3,
             "order_by_objpath": False,
             "interactive_flag": False,
@@ -2562,3 +2564,397 @@ def test_delete_retry_count_defaults_to_three(monkeypatch):
 def test_delete_retry_count_is_read_from_the_environment(monkeypatch):
     module = _load_with_env(monkeypatch, S3GC_S3_DELETE_RETRIES="0")
     assert module["args"].s3_delete_retries == 0
+
+
+# ---------------------------------------------------------------------------
+# Drain-before-delete and concurrent per-object deletes.
+#
+# Problem: do_use() deleted between block reads of the anti-join stream. On GCS
+# the per-object delete is slow, ClickHouse's HTTP send timeout aborted the
+# stream, and the next block read failed.
+# Acceptance criteria:
+#   A. Delete path drains and closes a sample's stream before its first delete;
+#      rows are bounded by --max-sample-rows (fail closed, before any delete).
+#   B. --delete-concurrency runs per-object deletes in a thread pool.
+#   C. The renderer maps DELETE_CONCURRENCY and MAX_SAMPLE_ROWS.
+# ---------------------------------------------------------------------------
+
+
+class JournalStreamCH(FakeCH):
+    """Records when the anti-join stream opens, yields blocks and closes."""
+
+    def __init__(self, journal, **kwargs):
+        super().__init__(**kwargs)
+        self.journal = journal
+
+    def query_row_block_stream(self, query):
+        owner = self
+        blocks = self.blocks
+
+        class Stream:
+            def __enter__(self):
+                owner.journal.append("open")
+
+                def gen():
+                    for block in blocks:
+                        owner.journal.append("block")
+                        yield block
+
+                return gen()
+
+            def __exit__(self, *exc):
+                owner.journal.append("close")
+                return False
+
+        return Stream()
+
+    def insert(self, table, rows, column_names):
+        super().insert(table, rows, column_names)
+        self.journal.append("tombstone")
+
+
+class JournalObjectMinio:
+    def __init__(self, journal, fail=()):
+        self.journal = journal
+        self.fail = set(fail)
+
+    def remove_object(self, bucket, name):
+        self.journal.append(f"delete:{name}")
+        if name in self.fail:
+            raise RuntimeError("boom")
+
+
+def _journal_setup(s3gc_module, args_factory, monkeypatch, blocks, minio=None, **overrides):
+    namespace = s3gc_module["do_use"].__globals__
+    journal = []
+    client = JournalStreamCH(journal, blocks=blocks)
+    monkeypatch.setitem(namespace, "args", args_factory(**overrides))
+    monkeypatch.setitem(namespace, "ch_client", client)
+    monkeypatch.setitem(namespace, "ch_writer", client)
+    monkeypatch.setitem(namespace, "minio_client", minio or JournalObjectMinio(journal))
+    return namespace, client, journal
+
+
+def test_delete_drains_and_closes_the_stream_before_the_first_delete(
+    s3gc_module, args_factory, monkeypatch
+):
+    blocks = [[("a", 1, "t"), ("b", 2, "t")], [("c", 3, "t")]]
+    _, client, journal = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, blocks,
+        use_remove_objects=False, deletebatchsize=2,
+    )
+    s3gc_module["do_use"]()
+
+    first_delete = next(i for i, e in enumerate(journal) if e.startswith("delete:"))
+    assert journal[:first_delete] == ["open", "block", "block", "close"]
+    # Every row is still deleted and tombstoned, in batches of two.
+    assert [e for e in journal if e.startswith("delete:")] == ["delete:a", "delete:b", "delete:c"]
+    assert [i[1] for i in client.inserts] == [
+        [["a", 1, "t", False], ["b", 2, "t", False]],
+        [["c", 3, "t", False]],
+    ]
+
+
+def test_batch_delete_path_also_drains_before_deleting(
+    s3gc_module, args_factory, monkeypatch
+):
+    journal_holder = {}
+
+    class BatchMinio:
+        def remove_objects(self, bucket, objects):
+            journal_holder["journal"].append("delete-batch")
+            return iter(())
+
+    _, _, journal = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, [[("a", 1, "t")], [("b", 2, "t")]],
+        minio=BatchMinio(),
+    )
+    journal_holder["journal"] = journal
+    s3gc_module["do_use"]()
+
+    assert journal.index("close") < journal.index("delete-batch")
+
+
+def test_each_sample_is_drained_before_its_own_deletes(
+    s3gc_module, args_factory, monkeypatch
+):
+    _, _, journal = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, [[("a", 1, "t")]],
+        use_remove_objects=False, samples=2,
+    )
+    s3gc_module["do_use"]()
+
+    assert journal.count("open") == 2
+    for index, event in enumerate(journal):
+        if event.startswith("delete:"):
+            # The stream most recently opened must already be closed.
+            assert journal[:index].count("open") == journal[:index].count("close")
+
+
+def test_oversized_sample_fails_closed_before_any_delete(
+    s3gc_module, args_factory, monkeypatch
+):
+    blocks = [[("a", 1, "t"), ("b", 2, "t")], [("c", 3, "t")]]
+    _, client, journal = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, blocks,
+        use_remove_objects=False, max_sample_rows=2,
+    )
+    with pytest.raises(s3gc_module["UserVisibleError"]) as excinfo:
+        s3gc_module["do_use"]()
+
+    message = str(excinfo.value)
+    assert "--samples" in message and "--usetotal" in message and "--max-sample-rows" in message
+    assert not [e for e in journal if e.startswith("delete")]
+    assert client.inserts == []
+    assert journal[-1] == "close"
+
+
+def test_sample_exactly_at_the_bound_is_deleted(s3gc_module, args_factory, monkeypatch):
+    _, client, journal = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, [[("a", 1, "t"), ("b", 2, "t")]],
+        use_remove_objects=False, max_sample_rows=2,
+    )
+    s3gc_module["do_use"]()
+    assert [e for e in journal if e.startswith("delete:")] == ["delete:a", "delete:b"]
+
+
+def test_dry_run_is_not_bounded_by_max_sample_rows(s3gc_module, args_factory, monkeypatch, caplog):
+    blocks = [[("a", 10, "t"), ("b", 20, "t")], [("c", 30, "t")]]
+    _, client, journal = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, blocks, dryrun_flag=True, max_sample_rows=1,
+    )
+    with caplog.at_level("INFO", logger="s3gc_test"):
+        s3gc_module["do_use"]()
+
+    assert "3 objects of total size 60" in caplog.text
+    assert journal == ["open", "block", "block", "close"]
+
+
+@pytest.mark.parametrize("overrides", [{"max_sample_rows": 0}, {"delete_concurrency": 0}])
+def test_invalid_delete_limits_are_rejected_before_any_delete(
+    s3gc_module, args_factory, monkeypatch, overrides
+):
+    _, client, journal = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, [[("a", 1, "t")]],
+        use_remove_objects=False, **overrides,
+    )
+    with pytest.raises(ValueError, match="positive integer"):
+        s3gc_module["do_use"]()
+    assert not [e for e in journal if e.startswith("delete")]
+    assert journal == []
+
+
+def test_new_options_have_safe_defaults_and_env_names(monkeypatch):
+    module = _load_with_env(monkeypatch)
+    assert module["args"].delete_concurrency == 1
+    assert module["args"].max_sample_rows == 2000000
+    module = _load_with_env(
+        monkeypatch, S3GC_DELETE_CONCURRENCY="8", S3GC_MAX_SAMPLE_ROWS="500"
+    )
+    assert module["args"].delete_concurrency == 8
+    assert module["args"].max_sample_rows == 500
+
+
+def test_new_options_accept_dashed_cli_spellings(monkeypatch):
+    import runpy
+
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.setattr(
+        sys, "argv",
+        [str(root / "s3gc.py"), "--delete-concurrency", "4", "--max-sample-rows", "9"],
+    )
+    module = runpy.run_path(str(root / "s3gc.py"), run_name="s3gc_test")
+    assert module["args"].delete_concurrency == 4
+    assert module["args"].max_sample_rows == 9
+
+
+def test_concurrent_deletes_overlap_and_checkpoint_once_per_batch(
+    s3gc_module, args_factory, monkeypatch
+):
+    import threading
+
+    # Four calls can only complete if four run at the same time.
+    barrier = threading.Barrier(4, timeout=5)
+
+    class ParallelMinio:
+        def __init__(self):
+            self.threads = set()
+
+        def remove_object(self, bucket, name):
+            self.threads.add(threading.get_ident())
+            barrier.wait()
+
+    minio = ParallelMinio()
+    rows = [(f"o{i}", i, "t") for i in range(4)]
+    _, client, _ = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, [rows], minio=minio,
+        use_remove_objects=False, delete_concurrency=4, deletebatchsize=4,
+    )
+    s3gc_module["do_use"]()
+
+    assert len(minio.threads) == 4
+    assert len(client.inserts) == 1
+    assert [r[0] for r in client.inserts[0][1]] == ["o0", "o1", "o2", "o3"]
+
+
+def test_concurrent_delete_failure_checkpoints_successes_then_raises(
+    s3gc_module, args_factory, monkeypatch
+):
+    rows = [(f"o{i}", i, "t") for i in range(4)]
+    _, client, journal = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, [rows],
+        minio=JournalObjectMinio([], fail={"o1"}),
+        use_remove_objects=False, delete_concurrency=3, deletebatchsize=10,
+    )
+    with pytest.raises(s3gc_module["S3DeletionError"]):
+        s3gc_module["do_use"]()
+
+    assert len(client.inserts) == 1
+    assert sorted(r[0] for r in client.inserts[0][1]) == ["o0", "o2", "o3"]
+
+
+def test_concurrent_delete_stops_after_a_failed_batch(s3gc_module, args_factory, monkeypatch):
+    """A failed batch must raise before the next batch is deleted."""
+    rows = [(f"o{i}", i, "t") for i in range(4)]
+    seen = []
+
+    class Minio:
+        def remove_object(self, bucket, name):
+            seen.append(name)
+            if name == "o0":
+                raise RuntimeError("boom")
+
+    _journal_setup(
+        s3gc_module, args_factory, monkeypatch, [rows], minio=Minio(),
+        use_remove_objects=False, delete_concurrency=2, deletebatchsize=2,
+    )
+    with pytest.raises(s3gc_module["S3DeletionError"]):
+        s3gc_module["do_use"]()
+    assert sorted(seen) == ["o0", "o1"]
+
+
+def test_s3_pool_is_at_least_as_large_as_the_delete_concurrency(
+    s3gc_module, args_factory, monkeypatch
+):
+    namespace = s3gc_module["connect_to_s3"].__globals__
+    captured = {}
+    monkeypatch.setitem(namespace, "Minio", lambda endpoint, **kw: captured.update(kw) or object())
+    monkeypatch.setitem(
+        namespace, "args",
+        args_factory(s3auth="iam", s3ip="s3.eu-central-1.amazonaws.com", s3port=443,
+                     s3secure_flag=True, s3sslcertfile="", s3_connect_timeout=15,
+                     s3_read_timeout=120, s3_retries=3, delete_concurrency=32),
+    )
+    s3gc_module["connect_to_s3"]()
+    assert captured["http_client"].connection_pool_kw["maxsize"] >= 32
+
+
+def _render(tmp_path, replacement=None, extra=""):
+    source = (ROOT / "deploy/kubernetes/example.env").read_text()
+    if replacement:
+        source = source.replace(*replacement)
+    path = tmp_path / "run.env"
+    path.write_text(source + extra)
+    return subprocess.run(
+        [sys.executable, str(ROOT / "deploy/kubernetes/render.py"), path],
+        capture_output=True, text=True, check=False,
+    )
+
+
+def test_renderer_omits_unset_delete_concurrency_and_max_sample_rows(tmp_path):
+    result = _render(tmp_path)
+    assert result.returncode == 0
+    assert "S3GC_DELETE_CONCURRENCY" not in result.stdout
+    assert "S3GC_MAX_SAMPLE_ROWS" not in result.stdout
+
+
+def test_renderer_keeps_configured_delete_concurrency_and_max_sample_rows(tmp_path):
+    result = _render(tmp_path, extra="\nDELETE_CONCURRENCY=16\nMAX_SAMPLE_ROWS=900000\n")
+    assert result.returncode == 0
+    assert "S3GC_DELETE_CONCURRENCY" in result.stdout and '"16"' in result.stdout
+    assert "S3GC_MAX_SAMPLE_ROWS" in result.stdout and '"900000"' in result.stdout
+
+
+@pytest.mark.parametrize("key", ["DELETE_CONCURRENCY", "MAX_SAMPLE_ROWS"])
+@pytest.mark.parametrize("value", ["0", "-1", "many", "1.5"])
+def test_renderer_rejects_invalid_delete_limits(tmp_path, key, value):
+    result = _render(tmp_path, extra=f"\n{key}={value}\n")
+    assert result.returncode == 64
+    assert f"{key} must be a positive integer when set" in result.stderr
+
+
+# Criterion E: GCS answers DELETE of a missing key with S3Error NoSuchKey
+# (AWS returns 204). On the per-object path that is a successful delete.
+
+
+def _no_such_key(s3gc_module, code="NoSuchKey"):
+    return s3gc_module["S3Error"](None, code, "gone", "res", "req", "host")
+
+
+class AbsentMinio:
+    def __init__(self, absent, real_errors=(), error=None):
+        self.absent = set(absent)
+        self.real_errors = set(real_errors)
+        self.error = error
+
+    def remove_object(self, bucket, name):
+        if name in self.absent:
+            raise self.error
+        if name in self.real_errors:
+            raise RuntimeError("boom")
+
+
+@pytest.mark.parametrize("concurrency", [1, 3])
+def test_no_such_key_counts_as_deleted(s3gc_module, args_factory, monkeypatch, caplog, concurrency):
+    rows = [("o0", 1, "t"), ("o1", 2, "t"), ("o2", 3, "t")]
+    minio = AbsentMinio({"o1"}, error=_no_such_key(s3gc_module))
+    _, client, _ = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, [rows], minio=minio,
+        use_remove_objects=False, delete_concurrency=concurrency,
+    )
+    with caplog.at_level("INFO", logger="s3gc_test"):
+        s3gc_module["do_use"]()
+
+    assert sorted(r[0] for r in client.inserts[0][1]) == ["o0", "o1", "o2"]
+    assert "already absent" in caplog.text
+    assert "1 already absent" in caplog.text
+
+
+@pytest.mark.parametrize("concurrency", [1, 3])
+def test_no_such_key_with_a_real_error_still_raises(
+    s3gc_module, args_factory, monkeypatch, concurrency
+):
+    rows = [("o0", 1, "t"), ("o1", 2, "t"), ("o2", 3, "t")]
+    minio = AbsentMinio({"o1"}, real_errors={"o2"}, error=_no_such_key(s3gc_module))
+    _, client, _ = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, [rows], minio=minio,
+        use_remove_objects=False, delete_concurrency=concurrency,
+    )
+    with pytest.raises(s3gc_module["S3DeletionError"]):
+        s3gc_module["do_use"]()
+    assert sorted(r[0] for r in client.inserts[0][1]) == ["o0", "o1"]
+
+
+@pytest.mark.parametrize("code", ["AccessDenied", "InternalError"])
+def test_other_s3_errors_are_still_failures(s3gc_module, args_factory, monkeypatch, code):
+    minio = AbsentMinio({"o0"}, error=_no_such_key(s3gc_module, code))
+    _, client, _ = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, [[("o0", 1, "t")]], minio=minio,
+        use_remove_objects=False,
+    )
+    with pytest.raises(s3gc_module["S3DeletionError"]):
+        s3gc_module["do_use"]()
+    assert client.inserts == []
+
+
+def test_absent_count_is_in_the_run_log_checkpoint(s3gc_module, args_factory, monkeypatch):
+    rows = [("o0", 1, "t"), ("o1", 2, "t")]
+    namespace, _, _ = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, [rows],
+        minio=AbsentMinio({"o1"}, error=_no_such_key(s3gc_module)),
+        use_remove_objects=False,
+    )
+    logged = []
+    monkeypatch.setitem(namespace, "run_log", lambda *a, **k: logged.append(a))
+    s3gc_module["do_use"]()
+    assert any("1 already absent" in str(a[1]) for a in logged if a[0] == "checkpoint")

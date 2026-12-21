@@ -11,6 +11,41 @@ See `CLAUDE.md`, rule 4. Describe findings by the behavior they expose.
 
 ## [Unreleased]
 
+### Fixed
+
+- The delete phase now reads each sample's whole anti-join result, and closes
+  the ClickHouse stream, before it deletes the first object of that sample.
+  A production GCS run deleted between block reads. GCS has no batch delete,
+  so one ~65k-row block took many minutes. ClickHouse's HTTP server aborts a
+  response when the client stops reading for `http_send_timeout` (30 s by
+  default, set on the listener, so a per-query setting does not change it).
+  Every sample after its first block then failed on the next block read. Rows
+  are held in memory up to the new `--max-sample-rows` /
+  `S3GC_MAX_SAMPLE_ROWS` (default 2000000). A larger sample fails before any
+  delete from it and tells the operator to raise `--samples` or set
+  `--usetotal`. Dry-run still streams. Checkpoints, per-sample preflight and
+  tombstone writes are unchanged.
+
+- Per-object deletion (GCS, or `--use-remove-objects false`) now treats an
+  `S3Error` with code `NoSuchKey` as a successful delete. GCS answers DELETE
+  of a missing key with that error, where AWS S3 returns 204. An object
+  ClickHouse removed after collect, or a resume after a batch that was
+  deleted but not checkpointed, otherwise failed the delete Job every time.
+  The row is tombstoned, logged at INFO as already absent, and counted in the
+  checkpoint log and run-log message ("N already absent"). Every other error
+  code still fails the batch after the confirmed rows are checkpointed.
+
+### Added
+
+- `--delete-concurrency` / `S3GC_DELETE_CONCURRENCY` (default 1, refused below
+  1): per-object deletion (GCS, or `--use-remove-objects false`) runs in a
+  thread pool within each batch. Confirmed deletes are still checkpointed once
+  per batch, and any failure still raises `S3DeletionError` afterwards. The
+  S3 connection pool is sized to match. Batch `remove_objects` is unchanged.
+- Optional `DELETE_CONCURRENCY` and `MAX_SAMPLE_ROWS` keys in the Kubernetes
+  renderer, template and `example.env`. Both validate as positive integers and
+  render no variable when empty.
+
 ### Documentation
 
 - Explained the difference between the collection age (`--age`,

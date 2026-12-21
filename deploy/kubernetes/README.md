@@ -352,7 +352,14 @@ becomes `S3GC_USEAGE`, and `RUNLOG` becomes `S3GC_RUNLOG_FLAG`.
 | Limits | `SAMPLES`, `DELETE_BATCH_SIZE`, `USEAGE_HOURS`, `ACTIVE_DEADLINE_SECONDS`, `TTL_SECONDS_AFTER_FINISHED`, `MEMORY_REQUEST`, `MEMORY_LIMIT` | Keep `SAMPLES` unchanged after collect for partition pruning. |
 | Behavior | `PHASE`, `DELETE_CONFIRMATION`, `ORDER_BY_OBJPATH`, `VERBOSE` | The renderer requires the confirmation token for delete and development automation. |
 
-`USETOTAL` is optional and limits each sample in a use phase. `RUNLOG` defaults
+`USETOTAL` is optional and limits each sample in a use phase.
+`DELETE_CONCURRENCY` is optional (default 1). It sets the threads for per-object
+deletion, which GCS uses. Try 8 to 32 for millions of objects on GCS.
+`MAX_SAMPLE_ROWS` is optional (default 2000000). The delete phase reads each
+sample completely before it deletes, and holds about 0.5 KB per row in memory.
+A larger sample fails before any delete. Then raise `SAMPLES` and re-collect,
+set `USETOTAL`, or raise this value with `MEMORY_LIMIT`. The renderer omits
+both variables when they are empty. `RUNLOG` defaults
 to `true`. Set it to `false` only when stdout is an adequate operational record.
 
 ## Durable run history

@@ -2971,9 +2971,13 @@ def test_thread_start_failure_checkpoints_only_what_the_started_worker_deleted(
     with pytest.raises(s3gc_module["S3DeletionError"]):
         s3gc_module["do_use"]()
 
-    # The worker claimed one row before stop was set, and takes no more after.
-    assert deleted == ["o0"]
-    assert [r[0] for r in client.inserts[0][1]] == deleted
+    # The contract: every delete that ran is tombstoned, and nothing else is.
+    # How many rows the started worker takes before the caller sets stop is
+    # scheduling-dependent (it may take o1.. between start_failed and stop),
+    # so assert the invariant rather than an exact count.
+    assert deleted and deleted[0] == "o0"
+    assert sorted(r[0] for r in client.inserts[0][1]) == sorted(deleted)
+    assert len(client.inserts) == 1
 
 
 @pytest.mark.parametrize("batch_path", [True, False])

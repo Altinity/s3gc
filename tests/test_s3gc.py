@@ -1,5 +1,6 @@
 from argparse import ArgumentError
 import os
+import re
 import subprocess
 import sys
 import types
@@ -351,6 +352,138 @@ def test_delete_entrypoint_requires_confirmation():
 
     assert result.returncode == 64
     assert "Refusing delete" in result.stderr
+
+
+def _run_scan_entrypoint(tmp_path, fake_body="", **env):
+    """Run the entrypoint with a fake `python` that records its flags and run id."""
+    calls_path = tmp_path / "calls"
+    fake_python = tmp_path / "python"
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        "printf '%s|%s\\n' \"$*\" \"${S3GC_RUNID:-}\" >> \"$CALLS_PATH\"\n" + fake_body
+    )
+    fake_python.chmod(0o755)
+    base = {k: v for k, v in os.environ.items() if not k.startswith("S3GC_")}
+    result = subprocess.run(
+        ["sh", str(ROOT / "docker/kubernetes-entrypoint.sh")],
+        env={
+            **base,
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "CALLS_PATH": str(calls_path),
+            "S3GC_PHASE": "scan",
+            **env,
+        },
+        capture_output=True, text=True, check=False,
+    )
+    calls = [
+        line.split("|") for line in calls_path.read_text().splitlines()
+    ] if calls_path.exists() else []
+    return result, calls
+
+
+def test_scan_entrypoint_runs_collect_then_dry_run(tmp_path):
+    result, calls = _run_scan_entrypoint(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert [flags for flags, _ in calls] == [
+        "/app/s3gc.py --collectonly --keepdata",
+        "/app/s3gc.py --usecollected --dry-run",
+    ]
+
+
+def test_scan_entrypoint_drops_the_inventory_on_a_fresh_run(tmp_path):
+    result, calls = _run_scan_entrypoint(tmp_path, S3GC_FRESH_RUN="true")
+
+    assert result.returncode == 0, result.stderr
+    assert [flags for flags, _ in calls] == [
+        "/app/s3gc.py --collectonly --keepdata --drop-collecttable",
+        "/app/s3gc.py --usecollected --dry-run",
+    ]
+
+
+def test_scan_entrypoint_stops_when_collect_fails(tmp_path):
+    result, calls = _run_scan_entrypoint(
+        tmp_path, fake_body="case \"$*\" in *--collectonly*) exit 42 ;; esac\n"
+    )
+
+    assert result.returncode == 42
+    assert [flags for flags, _ in calls] == ["/app/s3gc.py --collectonly --keepdata"]
+
+
+@pytest.mark.parametrize("token", ["DELETE_ORPHANS", "no", "false"])
+def test_scan_entrypoint_refuses_any_delete_confirmation(tmp_path, token):
+    """A scan Job must not be one variable away from a delete Job."""
+    result, calls = _run_scan_entrypoint(tmp_path, S3GC_DELETE_CONFIRMATION=token)
+
+    assert result.returncode == 64
+    assert "Refusing scan" in result.stderr
+    assert calls == []
+
+
+def test_scan_entrypoint_never_passes_delete_or_dev_flags(tmp_path):
+    _, calls = _run_scan_entrypoint(tmp_path, S3GC_FRESH_RUN="true")
+
+    flags = " ".join(flags for flags, _ in calls)
+    assert "--non-interactive" not in flags
+    assert "--dev-allow-short-useage" not in flags
+    # The only step that reads candidates is a dry-run.
+    assert all("--dry-run" in f for f, _ in calls if "--usecollected" in f)
+
+
+def test_scan_entrypoint_shares_a_generated_run_id(tmp_path):
+    result, calls = _run_scan_entrypoint(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    run_ids = {run_id for _, run_id in calls}
+    assert len(calls) == 2 and len(run_ids) == 1
+    assert re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{8}", run_ids.pop())
+
+
+def test_scan_entrypoint_keeps_a_configured_run_id(tmp_path):
+    _, calls = _run_scan_entrypoint(tmp_path, S3GC_RUNID="job-7")
+
+    assert [run_id for _, run_id in calls] == ["job-7", "job-7"]
+
+
+def test_renderer_accepts_scan(tmp_path):
+    result = _render(tmp_path, replacement=("PHASE=dry-run", "PHASE=scan"))
+
+    assert result.returncode == 0, result.stderr
+    assert 'value: "scan"' in result.stdout
+
+
+def test_renderer_rejects_scan_with_a_delete_confirmation(tmp_path):
+    source = (ROOT / "deploy/kubernetes/example.env").read_text()
+    path = tmp_path / "scan.env"
+    path.write_text(
+        source.replace("PHASE=dry-run", "PHASE=scan").replace(
+            "DELETE_CONFIRMATION=", "DELETE_CONFIRMATION=DELETE_ORPHANS"
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "deploy/kubernetes/render.py"), path],
+        capture_output=True, text=True, check=False,
+    )
+
+    assert result.returncode == 64
+    assert "scan" in result.stderr and "DELETE_CONFIRMATION" in result.stderr
+
+
+def test_renderer_keeps_the_age_floor_for_scan(tmp_path):
+    source = (ROOT / "deploy/kubernetes/example.env").read_text()
+    path = tmp_path / "scan.env"
+    path.write_text(
+        re.sub(r"(?m)^USEAGE_HOURS=.*$", "USEAGE_HOURS=1", source).replace(
+            "PHASE=dry-run", "PHASE=scan"
+        )
+    )
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "deploy/kubernetes/render.py"), path],
+        capture_output=True, text=True, check=False,
+    )
+
+    assert result.returncode == 64
+    assert "USEAGE_HOURS must be at least 24" in result.stderr
 
 
 def test_dev_automation_entrypoint_runs_collect_dry_run_and_delete(tmp_path):

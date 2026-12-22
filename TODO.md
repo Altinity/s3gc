@@ -39,15 +39,19 @@ are implemented and validated.
   configuration, dry-run output, and approval to that manifest; reject
   mismatches. Cover direct-prefix objects and frozen-only references, and
   distinguish listing-time age from age at deletion.
-- [ ] **Prevent long result streams from stalling during deletion.** A server
-  HTTP socket write timeout can surface later as a client stream-decoding
-  failure while synchronous S3 deletion and checkpoint writes occur between
-  reads. Backpressure is a plausible cause, not yet proven for every failure.
-  Evaluate draining each sample to bounded private storage or another design
-  that keeps the stream moving. Test capacity exhaustion, corruption, cleanup,
-  interrupted reads, reference freshness, and non-root Kubernetes operation
-  with a read-only root filesystem. Do not assume increasing a client timeout
-  changes the server's socket timeout.
+- [ ] **Bound memory for very large samples.** The delete phase now drains
+  each sample into memory (`--max-sample-rows`) before deleting; the
+  stalled-stream defect is fixed. Evaluate spilling an oversized sample to
+  bounded private storage instead of failing closed. Test capacity exhaustion,
+  corruption, cleanup, interrupted reads, reference freshness, and non-root
+  Kubernetes operation with a read-only root filesystem. Also consider a
+  freshness bound: a drained sample can be deleted hours after its anti-join ran.
+- [ ] **Tolerate a missing key on per-object delete (GCS).** GCS answers
+  DELETE of a missing key with `NoSuchKey` (AWS: 204), so a resume after a
+  deleted-but-not-checkpointed per-object batch fails. Tolerating it safely
+  needs the inventory bound to its bucket, endpoint and prefix (see the
+  manifest item). Without that binding, a Job aimed at the wrong existing
+  bucket would tombstone the whole inventory.
 - [ ] **Reconcile interrupted deletion safely.** Distinguish confirmed S3
   successes, per-key failures, unknown in-flight outcomes, and persisted
   tombstones. Define idempotent resume across an S3 success followed by a

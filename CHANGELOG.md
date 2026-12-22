@@ -11,6 +11,57 @@ See `CLAUDE.md`, rule 4. Describe findings by the behavior they expose.
 
 ## [Unreleased]
 
+### Fixed
+
+- The delete phase now reads each sample's whole anti-join result, and closes
+  the ClickHouse stream, before it deletes the first object of that sample.
+  A production GCS run deleted between block reads. GCS has no batch delete,
+  so one ~65k-row block took many minutes. ClickHouse's HTTP server aborts a
+  response when the client stops reading for `http_send_timeout` (30 s by
+  default, set on the listener, so a per-query setting does not change it).
+  Every sample after its first block then failed on the next block read. Rows
+  are held in memory up to the new `--max-sample-rows` /
+  `S3GC_MAX_SAMPLE_ROWS` (default 2000000). A larger sample fails before any
+  delete from it and tells the operator to raise `--samples` or set
+  `--usetotal`. Dry-run still streams. Checkpoints, per-sample preflight and
+  tombstone writes are unchanged.
+
+- Review hardening of the above:
+  - If starting a delete thread fails mid-batch, the deletes already
+    confirmed are still checkpointed, then `S3DeletionError` is raised. Rows
+    never started are neither deleted nor tombstoned. Concurrent deletes use
+    explicit worker threads with one result slot per row.
+  - Every row must start with `--s3path` (when set), on both delete paths,
+    or the sample fails before any delete.
+  - `--max-sample-rows` is checked per row, so at most that many candidate
+    rows are held. The driver also materializes each incoming block (about
+    `max_block_size` rows), so it does not cap all memory.
+- Operational notes for drained samples:
+  - A sample is deleted only after the whole sample has been read, so the
+    reference comparison is older for early rows than with streaming. Do not
+    run delete during restores or backups.
+  - Delete batches are now sliced across the whole sample, not per stream
+    block, so a batch can span what used to be two blocks.
+  - With `S3AUTH=iam` and a delete concurrency above 1, credential refresh
+    can happen concurrently. Prefer modest concurrency.
+
+### Added
+
+- `--delete-concurrency` / `S3GC_DELETE_CONCURRENCY` (default 1, refused below
+  1): per-object deletion (GCS, or `--use-remove-objects false`) runs on
+  worker threads within each batch. Confirmed deletes are still checkpointed once
+  per batch, and any failure still raises `S3DeletionError` afterwards. The
+  S3 connection pool is sized to match. The batch
+  `remove_objects` retry helper is unchanged, but batches are now sliced
+  across the drained sample. Request membership and checkpoint grouping
+  therefore differ from v0.9.0: a key from a later stream block can share a
+  request with an earlier failing key.
+- GCS answers DELETE of a missing key with `NoSuchKey` (AWS: 204). The
+  per-object path still treats that as a failure, as in v0.9.0. See `TODO.md`.
+- Optional `DELETE_CONCURRENCY` and `MAX_SAMPLE_ROWS` keys in the Kubernetes
+  renderer, template and `example.env`. Both validate as positive integers and
+  render no variable when empty.
+
 ### Documentation
 
 - Explained the difference between the collection age (`--age`,

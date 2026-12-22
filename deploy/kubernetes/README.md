@@ -330,6 +330,12 @@ retry within the running process, including bounded retries of keys a batch
 delete reports as failed with `InternalError`. Look for `retry` events before
 the final `error` event in the run log.
 
+On GCS (the per-object path), a Job can stop after a DELETE succeeded but before
+its checkpoint. A replacement Job then fails with `NoSuchKey` on that row. Recover
+with a manual, reviewed reconcile: stat the interrupted batch's keys in the
+approved bucket, then tombstone the ones that are gone. See `TODO.md` and issue
+#28. Keep `DELETE_BATCH_SIZE` small on GCS to bound that reconcile.
+
 After a successful delete, run the verification dry-run. Do not declare the
 cleanup complete until it reports zero candidates with `USETOTAL` cleared.
 That result covers the reviewed inventory and age window. It does not check
@@ -352,7 +358,21 @@ becomes `S3GC_USEAGE`, and `RUNLOG` becomes `S3GC_RUNLOG_FLAG`.
 | Limits | `SAMPLES`, `DELETE_BATCH_SIZE`, `USEAGE_HOURS`, `ACTIVE_DEADLINE_SECONDS`, `TTL_SECONDS_AFTER_FINISHED`, `MEMORY_REQUEST`, `MEMORY_LIMIT` | Keep `SAMPLES` unchanged after collect for partition pruning. |
 | Behavior | `PHASE`, `DELETE_CONFIRMATION`, `ORDER_BY_OBJPATH`, `VERBOSE` | The renderer requires the confirmation token for delete and development automation. |
 
-`USETOTAL` is optional and limits each sample in a use phase. `RUNLOG` defaults
+`USETOTAL` is optional and limits each sample in a use phase.
+`DELETE_CONCURRENCY` is optional (default 1). It sets the threads for per-object
+deletion, which GCS uses. Try 8 to 32 for millions of objects on GCS. With
+`S3AUTH=iam`, prefer a modest value, because credential refresh can run
+concurrently.
+`MAX_SAMPLE_ROWS` is optional (default 2000000). The delete phase reads each
+sample completely before it deletes, and holds about 0.5 KB per row in memory.
+A larger sample fails before any delete from that sample. Earlier samples may
+already be deleted and checkpointed. Then raise `SAMPLES` and re-collect,
+set `USETOTAL`, or raise this value with `MEMORY_LIMIT`.
+A sample is deleted only after it is fully read, so its reference comparison is
+older for early rows than with streaming. Do not run delete during restores or
+backups. Every candidate must start with the configured `S3PATH`, or the sample
+fails before any delete from that sample.
+The renderer omits these variables when they are empty. `RUNLOG` defaults
 to `true`. Set it to `false` only when stdout is an adequate operational record.
 
 ## Durable run history

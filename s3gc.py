@@ -17,6 +17,8 @@ It is possible to split these stages or do everything at one go.
 from argparse import Namespace
 import os
 import sys
+import queue
+from threading import Event, Thread
 from io import StringIO
 from minio import Minio
 from minio.deleteobjects import DeleteObject
@@ -386,6 +388,28 @@ parser.add_argument(
     type=int,
     default=1000,
     help="S3 objects to delete and checkpoint per progress batch",
+)
+parser.add_argument(
+    "--delete-concurrency",
+    "--deleteconcurrency",
+    dest="delete_concurrency",
+    type=int,
+    default=1,
+    help=(
+        "Concurrent per-object S3 deletes within a batch (used only when "
+        "--use-remove-objects is false, e.g. on GCS). 1 deletes one object at a time"
+    ),
+)
+parser.add_argument(
+    "--max-sample-rows",
+    "--maxsamplerows",
+    dest="max_sample_rows",
+    type=int,
+    default=2000000,
+    help=(
+        "Delete phase only: most anti-join rows held in memory for one sample. "
+        "A larger sample fails before anything is deleted"
+    ),
 )
 parser.add_argument(
     "--order-by-objpath",
@@ -777,6 +801,9 @@ ch_writer = None
 MINIMUM_USEAGE_HOURS = 24
 
 
+NOT_RUN = object()  # sentinel: a delete was never started for this row
+
+
 class S3DeletionError(RuntimeError):
     """A delete failed after successful deletions were checkpointed."""
 
@@ -784,8 +811,7 @@ class S3DeletionError(RuntimeError):
 # DeleteObjects can answer HTTP 200 and still report per-key errors in the
 # body. urllib3 never sees those, so they are retried here: only for these
 # codes, only for keys named in the request just sent, and only within a short
-# elapsed deadline, because the anti-join result stream stays paused while we
-# wait. InternalError is what production returned; widen deliberately, with a
+# elapsed deadline, so one batch cannot stall the delete for long. InternalError is what production returned; widen deliberately, with a
 # test.
 S3_DELETE_RETRYABLE_CODES = frozenset({"InternalError"})
 S3_DELETE_RETRY_BASE_SECONDS = 1
@@ -809,7 +835,7 @@ _monotonic = time.monotonic
 # So the same events are appended to a ClickHouse table. Three rules, each with
 # a test, because this is bookkeeping attached to an irreversible operation:
 #
-#   1. Writes go on ch_writer, NEVER ch_client. do_use() holds ch_client's
+#   1. Writes go on ch_writer, NEVER ch_client. a streaming do_use() holds ch_client's
 #      session for the whole anti-join stream, and a second query on a held
 #      session is SESSION_IS_LOCKED (373). Same reason tombstones live there.
 #   2. A logging failure NEVER fails the run. One failure disables the run log
@@ -1085,7 +1111,7 @@ def connect_to_ch():
     # Deliberately a second connection, not a convenience.
     #
     # clickhouse-connect gives each client its own auto-generated session_id, and
-    # ClickHouse allows one query at a time per session. do_use() holds ch_client's
+    # ClickHouse allows one query at a time per session. a dry-run do_use() holds ch_client's
     # session for the whole anti-join while it consumes query_row_block_stream, and
     # insert() issues its own DESCRIBE TABLE before writing. On the shared client
     # that DESCRIBE is a second concurrent query on a held session, which the server
@@ -1198,6 +1224,9 @@ def connect_to_s3():
         "secure": args.s3secure_flag,
         "region": s3_region,
         "http_client": urllib3.PoolManager(
+            # One connection per delete thread, so threads do not churn
+            # connections. urllib3's own default is 10.
+            maxsize=max(10, args.delete_concurrency),
             cert_reqs="CERT_NONE",
             timeout=urllib3.Timeout(
                 connect=args.s3_connect_timeout, read=args.s3_read_timeout
@@ -1591,12 +1620,28 @@ def do_use():
         raise ValueError("--deletebatchsize must be a positive integer")
     if not args.dryrun_flag and args.s3_delete_retries < 0:
         raise ValueError("--s3-delete-retries must be zero or a positive integer")
+    if not args.dryrun_flag and args.delete_concurrency < 1:
+        raise ValueError("--delete-concurrency must be a positive integer")
+    if not args.dryrun_flag and args.max_sample_rows < 1:
+        raise ValueError("--max-sample-rows must be a positive integer")
+
+    def guard_s3path(rows, sample):
+        """Fail closed before a sample's first delete if a key is outside --s3path."""
+        if not args.s3path:
+            return
+        outside = [row[0] for row in rows if not row[0].startswith(args.s3path)]
+        if outside:
+            raise UserVisibleError(
+                f"{len(outside)} candidate(s) in sample {sample} are outside --s3path "
+                f"{args.s3path!r} (for example {outside[0]!r}); nothing was deleted from this sample. "
+                "The inventory does not match this run's configuration"
+            )
 
     def checkpoint(rows, sample):
         nonlocal num_removed, total_size
         tombstones = [[row[0], row[1], row[2], False] for row in rows]
-        # ch_writer, not ch_client: the anti-join stream still holds
-        # ch_client's session. See connect_to_ch().
+        # ch_writer, not ch_client: a dry-run stream may hold ch_client's
+        # session, and the writer keeps inserts off it. See connect_to_ch().
         ch_writer.insert(
             tname,
             tombstones,
@@ -1636,50 +1681,118 @@ def do_use():
             phase="use",
         )
 
+        if args.dryrun_flag:
+            with ch_client.query_row_block_stream(antijoin) as stream:
+                for block in stream:
+                    for row in block:
+                        logger.debug(
+                            f"would remove if no dryrun flag  {row[0]} of size {row[1]}"
+                        )
+                        num_removed += 1
+                        total_size += row[1]
+            continue
+
+        # Drain the whole sample, and close the stream, before the first delete.
+        # ClickHouse's HTTP server aborts a response whose client stops reading
+        # for http_send_timeout (30 s by default, set on the listener, so a
+        # per-query setting cannot change it). Per-object deletes on GCS take
+        # far longer than that for one block.
+        sample_rows = []
         with ch_client.query_row_block_stream(antijoin) as stream:
             for block in stream:
-                selected_rows = []
                 for row in block:
-                    logger.debug(
-                        f"{'removing' if not args.dryrun_flag else 'would remove if no dryrun flag'}  {row[0]} of size {row[1]}"
-                    )
-                    selected_rows.append(row)
-
-                if args.dryrun_flag:
-                    num_removed += len(selected_rows)
-                    total_size += sum(row[1] for row in selected_rows)
-                    continue
-
-                for offset in range(0, len(selected_rows), args.deletebatchsize):
-                    batch_rows = selected_rows[offset : offset + args.deletebatchsize]
-                    if args.use_remove_objects:
-                        errors = remove_objects_with_retries(
-                            batch_rows, lambda rows: checkpoint(rows, sample)
+                    # Per row, so at most --max-sample-rows rows are ever held.
+                    if len(sample_rows) >= args.max_sample_rows:
+                        # main() records UserVisibleError in the run log.
+                        raise UserVisibleError(
+                            f"sample {sample} has more than --max-sample-rows "
+                            f"({args.max_sample_rows}) candidate objects; nothing was deleted "
+                            "from this sample. Re-collect with a larger --samples so each sample is "
+                            "smaller, set --usetotal to bound each pass, or raise "
+                            "--max-sample-rows if the pod has the memory"
                         )
-                    else:
-                        errors = []
-                        successful_rows = []
-                        for row in batch_rows:
+                    logger.debug(f"removing  {row[0]} of size {row[1]}")
+                    sample_rows.append(row)
+
+        guard_s3path(sample_rows, sample)
+
+        for offset in range(0, len(sample_rows), args.deletebatchsize):
+            batch_rows = sample_rows[offset : offset + args.deletebatchsize]
+            if args.use_remove_objects:
+                errors = remove_objects_with_retries(
+                    batch_rows, lambda rows: checkpoint(rows, sample)
+                )
+            else:
+                errors = []
+                successful_rows = []
+
+                def remove_one(row):
+                    try:
+                        minio_client.remove_object(args.s3bucket, row[0])
+                        return None
+                    except Exception as error:
+                        logger.info(f"error occurred when deleting object {row[0]} via remove_object {error}")
+                        return error
+
+                if args.delete_concurrency > 1:
+                    # Explicit worker threads, one result slot per row. If a
+                    # thread cannot start, the workers already running finish
+                    # their current row and take no more; rows never run are
+                    # neither deleted nor tombstoned, and confirmed ones are
+                    # still checkpointed below.
+                    results = [NOT_RUN] * len(batch_rows)
+                    pending = queue.Queue()
+                    for index in range(len(batch_rows)):
+                        pending.put(index)
+                    stop = Event()
+
+                    def worker():
+                        while not stop.is_set():
                             try:
-                                minio_client.remove_object(args.s3bucket, row[0])
-                                successful_rows.append(row)
-                            except Exception as error:
-                                logger.info(f"error occurred when deleting object {row[0]} via remove_object {error}")
-                                errors.append(error)
-                        if successful_rows:
-                            checkpoint(successful_rows, sample)
+                                index = pending.get_nowait()
+                            except queue.Empty:
+                                return
+                            results[index] = remove_one(batch_rows[index])
 
-                    if errors:
-                        run_log(
-                            "error",
-                            f"{len(errors)} S3 deletion error(s) in sample {sample}",
-                            objects=num_removed,
-                            bytes_=total_size,
-                            phase="use",
-                        )
-                        raise S3DeletionError(
-                            f"{len(errors)} S3 deletion error(s); successful deletes were checkpointed"
-                        )
+                    started = []
+                    for _ in range(min(args.delete_concurrency, len(batch_rows))):
+                        thread = Thread(target=worker, daemon=True)
+                        try:
+                            thread.start()
+                        except Exception as error:
+                            stop.set()
+                            logger.info(f"could not start a delete thread: {error}")
+                            errors.append(error)
+                            break
+                        started.append(thread)
+                    for thread in started:
+                        thread.join()
+                    outcomes = [
+                        (row, result)
+                        for row, result in zip(batch_rows, results)
+                        if result is not NOT_RUN
+                    ]
+                else:
+                    outcomes = [(row, remove_one(row)) for row in batch_rows]
+                for row, error in outcomes:
+                    if error is None:
+                        successful_rows.append(row)
+                    else:
+                        errors.append(error)
+                if successful_rows:
+                    checkpoint(successful_rows, sample)
+
+            if errors:
+                run_log(
+                    "error",
+                    f"{len(errors)} S3 deletion error(s) in sample {sample}",
+                    objects=num_removed,
+                    bytes_=total_size,
+                    phase="use",
+                )
+                raise S3DeletionError(
+                    f"{len(errors)} S3 deletion error(s); successful deletes were checkpointed"
+                )
 
     # "this attempt", not "this run": a resumed run leaves earlier attempts'
     # deletions out of these counters, so the line understated one aps1 run by

@@ -56,7 +56,7 @@ run does not impose that requirement when the count is unset.
 | <a id="option-s3ip"></a>`--s3-ip`, `--s3ip` | `S3GC_S3IP` / `s3ip` | `127.0.0.1`. String S3-compatible API hostname or IP. |
 | <a id="option-s3port"></a>`--s3-port`, `--s3port` | `S3GC_S3PORT` / `s3port` | `9001`. API port. |
 | <a id="option-s3bucket"></a>`--s3-bucket`, `--s3bucket` | `S3GC_S3BUCKET` / `s3bucket` | `root`. String bucket name. |
-| <a id="option-s3path"></a>`--s3-path`, `--s3path` | `S3GC_S3PATH` / `s3path` | `data/`. String listing prefix. Empty selects the bucket root. Set the scope consistently across phases. |
+| <a id="option-s3path"></a>`--s3-path`, `--s3path` | `S3GC_S3PATH` / `s3path` | `data/`. String listing prefix. Empty selects the bucket root. Set the scope consistently across phases. The delete phase refuses a sample before any delete if a candidate key does not start with this prefix. |
 | <a id="option-s3diskname"></a>`--s3-disk-name`, `--s3diskname` | `S3GC_S3DISKNAME` / `s3diskname` | `s3`. String ClickHouse disk name used in the reference join and inventory table name. Select the underlying object disk, not its cache disk. |
 | <a id="option-s3auth"></a>`--s3-auth`, `--s3auth` | `S3GC_S3AUTH` / `s3auth` | `static`. `static`, `aws`, or `iam` (case-insensitive). Static uses explicit keys or anonymous access if both are empty. AWS uses boto3. IAM uses MinIO's refreshable workload-identity provider. |
 | <a id="option-s3accesskey"></a>`--s3-access-key`, `--s3accesskey` | `S3GC_S3ACCESSKEY` / `s3accesskey` | empty. Static access key. Supply with the secret key. |
@@ -82,8 +82,7 @@ exponential backoff and full jitter starting at 1 second, for at most
 `--s3-delete-retries` rounds. No new round starts once it would end more than
 20 seconds after the first retry decision for that batch. A resend already in
 flight is bounded by the S3 timeouts and `--s3-retries` instead. The deadline
-is fixed because the ClickHouse result stream is paused while deletion
-retries. Each round writes a `retry` run-log event. Any other error
+is fixed so one batch cannot stall the delete for long. Each round writes a `retry` run-log event. Any other error
 code, a spent retry budget, or an error that does not name a key from the
 request stops the delete with `S3DeletionError`. An error that cannot be
 matched to a requested key checkpoints nothing from that response. Unresolved
@@ -126,8 +125,10 @@ S3. A delete requires object-deletion permission.
 | <a id="option-useafter"></a>`--use-after`, `--useafter` | `S3GC_USEAFTER` / `useafter` | none. Optional string. Process inventory keys lexically greater than this marker. |
 | <a id="option-usetotal"></a>`--use-total`, `--usetotal` | `S3GC_USETOTAL` / `usetotal` | none. Optional integer SQL limit **per sample**, not a global run limit. A positive value can bound a trial. Unset it for a full run and verification. |
 | <a id="option-deletebatchsize"></a>`--delete-batch-size`, `--deletebatchsize` | `S3GC_DELETEBATCHSIZE` / `deletebatchsize` | `1000`. Positive integer objects per deletion/checkpoint batch. |
+| <a id="option-delete_concurrency"></a>`--delete-concurrency`, `--deleteconcurrency` | `S3GC_DELETE_CONCURRENCY` / `delete_concurrency` | `1`. Positive integer. Threads for per-object deletion within one batch. It applies only when `--use-remove-objects` is false, including the automatic GCS fallback. Each batch is still checkpointed once, after all its deletes finish. With `S3AUTH=iam`, credential refresh can happen concurrently, so prefer modest values. A value below 1 is refused before any delete. The S3 connection pool grows to match. |
+| <a id="option-max_sample_rows"></a>`--max-sample-rows`, `--maxsamplerows` | `S3GC_MAX_SAMPLE_ROWS` / `max_sample_rows` | `2000000`. Positive integer. Delete phase only. The delete phase reads each sample's whole candidate list and closes the ClickHouse stream before the first delete, so a slow delete cannot hit the server's HTTP send timeout. This option caps the accumulated candidate list (roughly 0.5 KB per row). The driver also materializes each incoming block (about `max_block_size` rows), so it does not cap all memory. A larger sample fails before anything from it is deleted. Re-collect with a larger `--samples`, set `--usetotal`, or raise this value. Dry-run still streams and ignores it. The check is per row, so at most this many rows are held. |
 | <a id="option-order_by_objpath"></a>`--order-by-objpath`. Explicit-value forms: `--order-by-objpath-flag` | `S3GC_ORDER_BY_OBJPATH` / `order_by_objpath` | `false`. Boolean. Order candidates by key within each sample. Sorting can be expensive. |
-| <a id="option-use_remove_objects"></a>`--use-remove-objects`, `--useremoveobjects` | `S3GC_USE_REMOVE_OBJECTS` / `use_remove_objects` | `true`. Boolean. This option requires a value. Use batch S3 deletion when true, per-object deletion when false. The recognized GCS endpoint switches to per-object deletion automatically. |
+| <a id="option-use_remove_objects"></a>`--use-remove-objects`, `--useremoveobjects` | `S3GC_USE_REMOVE_OBJECTS` / `use_remove_objects` | `true`. Boolean. This option requires a value. Use batch S3 deletion when true, per-object deletion when false. The recognized GCS endpoint switches to per-object deletion automatically. GCS answers a delete of a missing key with `NoSuchKey`. Per-object deletion treats that as a failure. |
 | <a id="option-interactive_flag"></a>`--non-interactive`, `--noninteractive`. Explicit-value forms: `--interactive-flag` | `S3GC_INTERACTIVE_FLAG` / `interactive_flag` | `true`. Boolean controls the CLI prompt. `--non-interactive` sets false. The prompt appears only when both stdin and stdout are terminals. A non-terminal run does not prompt even with the default. The Kubernetes token gate is separate. |
 | <a id="option-dev_allow_short_useage"></a>`--dev-allow-short-useage` | `S3GC_DEV_ALLOW_SHORT_USEAGE` / `dev_allow_short_useage` | `false`. Boolean. This option requires a value. Permits a use age below 24 hours for isolated development fixtures only. Never use for customer or production data. |
 

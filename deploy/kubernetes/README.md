@@ -359,8 +359,9 @@ becomes `S3GC_USEAGE`, and `RUNLOG` becomes `S3GC_RUNLOG_FLAG`.
 | Behavior | `PHASE`, `DELETE_CONFIRMATION`, `ORDER_BY_OBJPATH`, `VERBOSE` | The renderer requires the confirmation token for delete and development automation. |
 
 `USETOTAL` is optional and limits each sample in a use phase.
-`DELETE_CONCURRENCY` is optional (default 1). It sets the threads for per-object
-deletion, which GCS uses. Try 8 to 32 for millions of objects on GCS. With
+`DELETE_CONCURRENCY` is optional (default 8). It sets the threads for per-object
+deletion, which GCS uses. Batch deletion (AWS) ignores it. Raise it to 16 to 32
+for tens of millions of objects on GCS, or set 1 to delete one object at a time. With
 `S3AUTH=iam`, prefer a modest value, because credential refresh can run
 concurrently.
 `MAX_SAMPLE_ROWS` is optional (default 2000000). The delete phase reads each

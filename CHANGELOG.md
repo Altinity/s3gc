@@ -11,6 +11,11 @@ See `CLAUDE.md`, rule 4. Describe findings by the behavior they expose.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-22
+
+A read-only `scan` phase and a machine-readable run summary, for programs
+that schedule s3gc and read its results. The delete lifecycle is unchanged.
+
 ### Added
 
 - `PHASE=scan` in the Kubernetes entrypoint and renderer: collect, then

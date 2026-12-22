@@ -45,7 +45,7 @@ import hashlib
 
 # Reported in the run summary. A test keeps it equal to the newest release in
 # CHANGELOG.md, so a release cut has to change both.
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 
 usage = """
     s3 garbage collector for ClickHouse

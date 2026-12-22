@@ -433,8 +433,15 @@ dry-run.
 | `collect.list_requests` | List requests: one per 1000 keys listed, at least one. Computed from the object count, not measured on the wire. |
 | `use.objects`, `use.bytes` | Candidates found by a dry-run, or deletions S3 confirmed in this attempt. |
 | `use.samples` | The number of samples processed. |
-| `use.delete_requests` | Delete requests sent, including retries. Zero for a dry-run. |
+| `use.delete_requests` | Delete calls s3gc made, including its own resends of keys that failed. Zero for a dry-run. |
 | `use.digest` | A 64-bit digest of the keys and sizes counted in `use.objects`. It does not depend on order, so two dry-runs with the same candidates report the same value. |
+
+Both request counters count s3gc's calls. The HTTP client retries a failed
+request inside one call (`--s3-retries`), and those attempts are not counted,
+so the provider may bill slightly more requests after transient errors.
+
+A delete declined at the interactive prompt writes no summary: nothing ran.
+A delete that finds nothing to remove writes one, with zero counts.
 
 The summary holds counts and scope only. To estimate what a run cost or would
 save, multiply the request counts and bytes by your provider's prices; s3gc

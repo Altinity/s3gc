@@ -838,6 +838,9 @@ run_stats = {}
 _process_started = _monotonic()
 # ListObjectsV2 returns at most this many keys per request.
 S3_LIST_PAGE_SIZE = 1000
+# Both request counters count the calls s3gc makes. urllib3 retries a failed
+# HTTP request inside one call (see connect_to_s3), and those attempts are not
+# visible here, so the wire count can be higher after transient S3 errors.
 
 
 def list_requests_for(objects_listed):
@@ -1662,6 +1665,17 @@ def do_use():
         else:
             return antijoin
 
+    # Kept current as the phase runs, not filled in at the end: a delete that
+    # fails part-way must still leave honest counters behind. Set before the
+    # interactive prompt, whose "nothing to do" exit is a completed run too.
+    stats = run_stats["use"] = {
+        "objects": 0,
+        "bytes": 0,
+        "samples": args.samples,
+        "delete_requests": 0,
+        "digest": f"{0:016x}",
+    }
+
     if (
         args.interactive_flag
         and not args.dryrun_flag
@@ -1675,6 +1689,9 @@ def do_use():
         num_rows, total_size = result.result_rows[0]
         if num_rows == 0:
             logger.info("Nothing to do")
+            # This exit skips the end of main(), so write the summary here:
+            # zero candidates is a result, and a consumer expects one.
+            emit_summary()
             run_log("finish", "nothing to do", phase="use")
             graceful_exit()
 
@@ -1692,15 +1709,6 @@ def do_use():
     num_removed = 0
     total_size = 0
     digest = 0
-    # Kept current as the phase runs, not filled in at the end: a delete that
-    # fails part-way must still leave honest counters behind.
-    stats = run_stats["use"] = {
-        "objects": 0,
-        "bytes": 0,
-        "samples": args.samples,
-        "delete_requests": 0,
-        "digest": f"{0:016x}",
-    }
 
     def sync_stats():
         stats["objects"] = num_removed

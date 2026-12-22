@@ -31,9 +31,11 @@ See `CLAUDE.md`, rule 4. Describe findings by the behavior they expose.
   request counts were recorded nowhere. The summary names the run, its scope,
   the s3gc version and image, elapsed seconds, and per-phase counters:
   objects listed and inventoried and list requests for collect; candidates or
-  confirmed deletions, delete requests (including retries) and an
+  confirmed deletions, delete calls (including resends of failed keys) and an
   order-independent digest of the keys and sizes for use. List requests are
-  computed as one per 1000 keys listed, not measured. A failed phase writes
+  computed as one per 1000 keys listed, not measured. Both request counters
+  count the calls s3gc makes: attempts the HTTP client retries inside one
+  call are not visible to it and are not counted. A failed phase writes
   no summary. The run-log table is unchanged, so existing tables need no
   migration. The summary holds no prices: cost depends on the provider.
 - The Kubernetes Job template passes the pinned image reference as

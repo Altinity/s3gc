@@ -3507,3 +3507,52 @@ def test_renderer_passes_the_pinned_image_to_the_job(tmp_path):
     image = re.search(r"(?m)^IMAGE=(.*)$", (ROOT / "deploy/kubernetes/example.env").read_text()).group(1)
     assert "- name: S3GC_IMAGE" in result.stdout
     assert f'value: "{image}"' in result.stdout
+
+
+def test_interactive_delete_with_nothing_to_do_still_writes_a_summary(
+    s3gc_module, args_factory, monkeypatch, capsys
+):
+    """Zero candidates is a completed run with a result, not a missing one."""
+    import json
+
+    namespace = s3gc_module["do_use"].__globals__
+
+    class NothingToDoCH(RecordingCH):
+        def query(self, query):
+            if "COUNT(1), SUM(size)" in query:
+                return types.SimpleNamespace(result_rows=[(0, None)])
+            return super().query(query)
+
+    writer = RecordingCH()
+    monkeypatch.setitem(
+        namespace, "args",
+        args_factory(interactive_flag=True, dryrun_flag=False, usecollected_flag=True,
+                     collectonly_flag=False, samples=4),
+    )
+    monkeypatch.setitem(namespace, "ch_client", NothingToDoCH())
+    monkeypatch.setitem(namespace, "ch_writer", writer)
+    monkeypatch.setitem(namespace, "run_log_enabled", True)
+    monkeypatch.setitem(namespace, "run_id", "test-run")
+    monkeypatch.setitem(namespace, "log_tname", "`aux_log`")
+    monkeypatch.setitem(namespace, "run_stats", {})
+    monkeypatch.setattr(os, "isatty", lambda fd: True)
+    monkeypatch.setattr(sys.stdout, "fileno", lambda: 1, raising=False)
+    monkeypatch.setattr(sys.stdin, "fileno", lambda: 0, raising=False)
+
+    def stop():
+        raise SystemExit(0)
+
+    monkeypatch.setitem(namespace, "graceful_exit", stop)
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit):
+        s3gc_module["do_use"]()
+
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    assert len(lines) == 1
+    summary = json.loads(lines[0])
+    assert summary["use"] == {
+        "objects": 0, "bytes": 0, "samples": 4, "delete_requests": 0, "digest": "0" * 16,
+    }
+    events = [row[3] for _, rows, _ in writer.inserts for row in rows]
+    assert events == ["summary", "finish"]

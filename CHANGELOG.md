@@ -11,6 +11,20 @@ See `CLAUDE.md`, rule 4. Describe findings by the behavior they expose.
 
 ## [Unreleased]
 
+### Added
+
+- `PHASE=scan` in the Kubernetes entrypoint and renderer: collect, then
+  dry-run, in one read-only Job. Reporting orphans used to take two Jobs with
+  an operator in between, which does not suit scheduled or one-button scans.
+  A failed collect stops the Job before the dry-run. A scan refuses to start
+  when `S3GC_DELETE_CONFIRMATION` has any value, valid or not, and the
+  renderer rejects `PHASE=scan` with a `DELETE_CONFIRMATION`, so a scan
+  manifest cannot be one variable away from a delete. Both steps write
+  run-log rows under one run id: `S3GC_RUNID` when set, otherwise one the
+  entrypoint generates. `S3GC_FRESH_RUN=true` and the 24 hour `USEAGE_HOURS`
+  floor apply as in the separate phases. The delete lifecycle is unchanged: a
+  delete still needs a reviewed result, approval and the confirmation token.
+
 ## [0.10.0] - 2026-12-22
 
 An operational release driven by a production GCS delete that could not finish

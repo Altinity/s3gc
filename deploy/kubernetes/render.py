@@ -88,8 +88,12 @@ def validate(values: dict[str, str]) -> None:
     missing = sorted(REQUIRED - values.keys())
     if missing:
         raise ValueError("missing required values: " + ", ".join(missing))
-    if values["PHASE"] not in {"collect", "dry-run", "delete", "dev-automation"}:
-        raise ValueError("PHASE must be collect, dry-run, delete, or dev-automation")
+    if values["PHASE"] not in {"collect", "dry-run", "scan", "delete", "dev-automation"}:
+        raise ValueError("PHASE must be collect, dry-run, scan, delete, or dev-automation")
+    # The entrypoint refuses this too. Failing at render time keeps a scan
+    # manifest that carries a delete token from ever reaching a cluster.
+    if values["PHASE"] == "scan" and values.get("DELETE_CONFIRMATION"):
+        raise ValueError("scan is read-only: DELETE_CONFIRMATION must be empty for PHASE=scan")
     if values["PHASE"] in {"delete", "dev-automation"} and values.get("DELETE_CONFIRMATION") != DELETE_CONFIRMATION:
         raise ValueError(
             f"{values['PHASE']} requires DELETE_CONFIRMATION={DELETE_CONFIRMATION}"

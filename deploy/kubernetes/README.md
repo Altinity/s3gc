@@ -303,6 +303,13 @@ kubectl -n '<namespace>' logs -f 'job/<job-name>'
 | Delete | After written human approval, set `PHASE=delete`, a new `JOB_NAME`, and `DELETE_CONFIRMATION=DELETE_ORPHANS`. | Delete and checkpoint confirmed batches. |
 | Verify | Set `PHASE=dry-run`, a new `JOB_NAME`, and clear `DELETE_CONFIRMATION`. | Report zero candidates. |
 
+`PHASE=scan` runs Collect and Review in one read-only Job, for scheduled or
+unattended reporting. It lists the bucket, then reports the candidate count and
+bytes. If collect fails, the Job stops and the dry-run does not run. A scan
+refuses to start when `DELETE_CONFIRMATION` has any value, and the renderer
+rejects that combination. Both steps share one run id in the run log. A scan
+replaces neither the human review of its result nor the approval before delete.
+
 Do not run delete from an unreviewed dry-run. Before the first full delete for
 a new image or cluster, set `USETOTAL` to a few thousand objects per sample
 for a bounded trial delete. Clear it before the full run and verification.
@@ -315,6 +322,7 @@ The entrypoint selects the CLI flags for each phase:
 | --- | --- |
 | Collect | `--collectonly --keepdata` |
 | Dry-run and verify | `--usecollected --dry-run` |
+| Scan | The collect flags, then the dry-run flags, as two steps in one Job |
 | Delete | `--usecollected --keepdata --non-interactive`, after the token and cluster-input gates |
 
 See the [CLI reference](../../docs/cli-reference.md) for parameter details.

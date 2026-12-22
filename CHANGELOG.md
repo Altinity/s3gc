@@ -11,6 +11,21 @@ See `CLAUDE.md`, rule 4. Describe findings by the behavior they expose.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-22
+
+An operational release driven by a production GCS delete that could not finish
+a sample. The delete phase now reads each sample completely, and closes the
+ClickHouse stream, before it deletes anything, so slow deletes no longer trip
+the server's 30 s `http_send_timeout`. Per-object deletion (GCS) runs on 8
+threads by default.
+
+**Upgrade note (all providers, including AWS):** a delete sample may hold at
+most `--max-sample-rows` / `MAX_SAMPLE_ROWS` candidates (default 2000000,
+about 1 GB of pod memory). A larger sample fails before anything is deleted
+from it; earlier samples stay deleted and checkpointed. For very large
+cleanups, raise `SAMPLES` and re-collect, set `USETOTAL`, or raise
+`MAX_SAMPLE_ROWS` together with `MEMORY_LIMIT`.
+
 ### Fixed
 
 - The delete phase now reads each sample's whole anti-join result, and closes

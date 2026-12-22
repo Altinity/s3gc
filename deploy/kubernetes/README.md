@@ -403,6 +403,43 @@ For a failed delete, inspect the latest `checkpoint` event before starting its
 replacement Job. A run-log write failure falls back to stdout and does not stop
 the cleanup.
 
+### Run summary
+
+A phase that completes prints one JSON object on a line of its own to stdout.
+It writes the same JSON as the `message` of a `summary` row, just before the
+final `finish` row. A failed phase writes no summary, only its `error` row.
+Read the summary instead of parsing log messages:
+
+```sql
+SELECT message
+FROM   <db>.<prefix><disk>_log
+WHERE  run_id = '<job-name>' AND event = 'summary'
+ORDER BY event_time;
+```
+
+A scan writes two summaries under one run id: one for collect, one for the
+dry-run.
+
+| Field | Meaning |
+| --- | --- |
+| `type` | Always `s3gc-summary`. |
+| `run_id`, `phase`, `dry_run` | The run, its phase (`collect`, `dry-run`, `delete` or `collect+use`), and whether it could delete. |
+| `s3bucket`, `s3path`, `s3diskname`, `clustername` | The scope of the run. |
+| `age_hours`, `useage_hours` | The collection age and the use age. |
+| `version`, `image` | The s3gc version, and the image reference the Job template passes as `S3GC_IMAGE` (empty outside Kubernetes). |
+| `elapsed_seconds` | Wall-clock time of this process. |
+| `collect.objects_listed` | Every object the listing returned, including those too young for the inventory. |
+| `collect.objects`, `collect.bytes` | Objects written to the inventory, and their size. |
+| `collect.list_requests` | List requests: one per 1000 keys listed, at least one. Computed from the object count, not measured on the wire. |
+| `use.objects`, `use.bytes` | Candidates found by a dry-run, or deletions S3 confirmed in this attempt. |
+| `use.samples` | The number of samples processed. |
+| `use.delete_requests` | Delete requests sent, including retries. Zero for a dry-run. |
+| `use.digest` | A 64-bit digest of the keys and sizes counted in `use.objects`. It does not depend on order, so two dry-runs with the same candidates report the same value. |
+
+The summary holds counts and scope only. To estimate what a run cost or would
+save, multiply the request counts and bytes by your provider's prices; s3gc
+does not know them.
+
 ## Development automation only
 
 `PHASE=dev-automation` runs collect, dry-run, and delete in one Job. It starts

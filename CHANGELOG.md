@@ -24,6 +24,22 @@ See `CLAUDE.md`, rule 4. Describe findings by the behavior they expose.
   entrypoint generates. `S3GC_FRESH_RUN=true` and the 24 hour `USEAGE_HOURS`
   floor apply as in the separate phases. The delete lifecycle is unchanged: a
   delete still needs a reviewed result, approval and the confirmation token.
+- A machine-readable run summary. A phase that completes prints one JSON
+  object on its own line to stdout and writes the same JSON as the message of
+  a `summary` run-log row, before the final `finish` row. A program that
+  schedules s3gc had to parse log messages to learn what a run found, and the
+  request counts were recorded nowhere. The summary names the run, its scope,
+  the s3gc version and image, elapsed seconds, and per-phase counters:
+  objects listed and inventoried and list requests for collect; candidates or
+  confirmed deletions, delete requests (including retries) and an
+  order-independent digest of the keys and sizes for use. List requests are
+  computed as one per 1000 keys listed, not measured. A failed phase writes
+  no summary. The run-log table is unchanged, so existing tables need no
+  migration. The summary holds no prices: cost depends on the provider.
+- The Kubernetes Job template passes the pinned image reference as
+  `S3GC_IMAGE`, which the summary reports as `image`.
+- `s3gc.py` has a `__version__`. A test keeps it equal to the newest release
+  in this file.
 
 ## [0.10.0] - 2026-12-22
 

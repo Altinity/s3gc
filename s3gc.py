@@ -40,6 +40,12 @@ import socket
 import random
 import time
 import uuid
+import json
+import hashlib
+
+# Reported in the run summary. A test keeps it equal to the newest release in
+# CHANGELOG.md, so a release cut has to change both.
+__version__ = "0.10.0"
 
 usage = """
     s3 garbage collector for ClickHouse
@@ -822,6 +828,28 @@ _sleep = time.sleep
 _jitter = random.uniform
 _monotonic = time.monotonic
 
+# --- run summary ------------------------------------------------------------
+#
+# What a run found and what it cost, as one JSON object: for a program that
+# schedules s3gc, which should not have to parse log messages. The phases fill
+# run_stats as they go; emit_summary() writes it once, for a run that completed.
+# Only counters and the scope of the run go in. Never a credential.
+run_stats = {}
+_process_started = _monotonic()
+# ListObjectsV2 returns at most this many keys per request.
+S3_LIST_PAGE_SIZE = 1000
+
+
+def list_requests_for(objects_listed):
+    """List requests a listing of this many keys needs. An empty one still costs one."""
+    return max(1, -(-objects_listed // S3_LIST_PAGE_SIZE))
+
+
+def row_digest(row):
+    """A 64-bit hash of one object's key and size, for an order-independent XOR."""
+    data = f"{row[0]}\0{row[1]}".encode()
+    return int.from_bytes(hashlib.blake2b(data, digest_size=8).digest(), "big")
+
 
 ##############################################################
 # Durable run log.
@@ -957,6 +985,37 @@ def current_phase():
     if args.usecollected_flag:
         return "delete"
     return "collect+use"
+
+
+def emit_summary():
+    """Print the run summary as one JSON line and store it in the run log."""
+    summary = {
+        "type": "s3gc-summary",
+        "run_id": run_id or getattr(args, "runid", "") or "",
+        "phase": current_phase(),
+        "dry_run": bool(args.dryrun_flag),
+        "s3bucket": args.s3bucket,
+        "s3path": args.s3path,
+        "s3diskname": args.s3diskname,
+        "clustername": args.clustername,
+        "age_hours": getattr(args, "age", None),
+        "useage_hours": getattr(args, "useage", None),
+        "version": __version__,
+        # The pod cannot read its own image digest; the Job template passes it.
+        "image": os.environ.get("S3GC_IMAGE", ""),
+        "elapsed_seconds": round(_monotonic() - _process_started, 3),
+    }
+    summary.update(run_stats)
+    line = json.dumps(summary, sort_keys=True)
+    # Printed even with --silent and without a run log: this line is the result.
+    print(line, flush=True)
+    result = run_stats.get("use") or run_stats.get("collect") or {}
+    run_log(
+        "summary",
+        line,
+        objects=result.get("objects", 0),
+        bytes_=result.get("bytes", 0),
+    )
 
 
 def quote_sql_string(value):
@@ -1258,6 +1317,11 @@ def connect_to_s3():
     )
 
 
+def _count_delete_requests(count):
+    stats = run_stats.setdefault("use", {})
+    stats["delete_requests"] = stats.get("delete_requests", 0) + count
+
+
 def remove_objects_reconnecting(batch_rows):
     """Delete one batch, reconnecting once if the S3 transport is stale.
 
@@ -1266,6 +1330,7 @@ def remove_objects_reconnecting(batch_rows):
     """
     for attempt in range(2):
         try:
+            _count_delete_requests(1)
             return list(
                 minio_client.remove_objects(
                     args.s3bucket, [DeleteObject(row[0]) for row in batch_rows]
@@ -1412,6 +1477,7 @@ def do_collect():
     go_on = True
     rest_row_nums = args.total  # None if not set
     num_inserted = 0
+    num_listed = 0
     total_size = 0
     # Progress is throttled rather than per-batch: at the default
     # collectbatchsize=1024 a ten-million-object bucket would otherwise write
@@ -1423,6 +1489,9 @@ def do_collect():
         for batch_element in range(0, args.collectbatchsize):
             try:
                 obj = next_s3_object(objects)
+                # Counted before the age filter: an object too young for the
+                # inventory was still listed, and still paid for.
+                num_listed += 1
                 delta = datetime.datetime.now(datetime.timezone.utc) - obj.last_modified
                 # total_seconds(), not .seconds: the latter is the sub-day
                 # remainder (0..86399), so any object older than a day reported
@@ -1460,6 +1529,12 @@ def do_collect():
     logger.info(
         f"information about {num_inserted} objects of total size {total_size} is inserted in {tname}"
     )
+    run_stats["collect"] = {
+        "objects_listed": num_listed,
+        "objects": num_inserted,
+        "bytes": total_size,
+        "list_requests": list_requests_for(num_listed),
+    }
     run_log(
         "finish",
         f"collected {num_inserted} objects into {tname}",
@@ -1616,6 +1691,22 @@ def do_use():
 
     num_removed = 0
     total_size = 0
+    digest = 0
+    # Kept current as the phase runs, not filled in at the end: a delete that
+    # fails part-way must still leave honest counters behind.
+    stats = run_stats["use"] = {
+        "objects": 0,
+        "bytes": 0,
+        "samples": args.samples,
+        "delete_requests": 0,
+        "digest": f"{0:016x}",
+    }
+
+    def sync_stats():
+        stats["objects"] = num_removed
+        stats["bytes"] = total_size
+        stats["digest"] = f"{digest:016x}"
+
     if not args.dryrun_flag and args.deletebatchsize < 1:
         raise ValueError("--deletebatchsize must be a positive integer")
     if not args.dryrun_flag and args.s3_delete_retries < 0:
@@ -1638,7 +1729,7 @@ def do_use():
             )
 
     def checkpoint(rows, sample):
-        nonlocal num_removed, total_size
+        nonlocal num_removed, total_size, digest
         tombstones = [[row[0], row[1], row[2], False] for row in rows]
         # ch_writer, not ch_client: a dry-run stream may hold ch_client's
         # session, and the writer keeps inserts off it. See connect_to_ch().
@@ -1649,6 +1740,10 @@ def do_use():
         )
         num_removed += len(rows)
         total_size += sum(row[1] for row in rows)
+        # Confirmed deletions only: the digest describes what was removed.
+        for row in rows:
+            digest ^= row_digest(row)
+        sync_stats()
         logger.info(
             f"delete checkpoint: {num_removed} objects / {total_size} bytes removed so far"
         )
@@ -1690,6 +1785,8 @@ def do_use():
                         )
                         num_removed += 1
                         total_size += row[1]
+                        digest ^= row_digest(row)
+            sync_stats()
             continue
 
         # Drain the whole sample, and close the stream, before the first delete.
@@ -1774,6 +1871,8 @@ def do_use():
                     ]
                 else:
                     outcomes = [(row, remove_one(row)) for row in batch_rows]
+                # One request per object that was actually sent.
+                _count_delete_requests(len(outcomes))
                 for row, error in outcomes:
                     if error is None:
                         successful_rows.append(row)
@@ -1847,6 +1946,9 @@ def main():
         if not args.collectonly_flag:
             do_use()
 
+        # Only for a run that completed: a failed run has an `error` row, and a
+        # summary beside it would read as a result.
+        emit_summary()
         run_log("finish", f"{current_phase()} phase completed")
         graceful_exit()
     except UserVisibleError as exc:

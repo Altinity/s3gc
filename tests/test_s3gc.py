@@ -3320,7 +3320,7 @@ def test_delete_summary_counts_requests_including_retries(
     s3gc_module, args_factory, monkeypatch
 ):
     monkeypatch.setitem(s3gc_module["do_use"].__globals__, "_sleep", lambda seconds: None)
-    minio = ScriptedMinio([[S3DeleteError("b")], []])
+    minio = ScriptedMinio([[KeyDeleteError("b")], []])
     stats = _use_stats(
         s3gc_module, args_factory, monkeypatch,
         [[("a", 1, "t"), ("b", 2, "t")]], minio=minio, use_remove_objects=True,
@@ -3352,7 +3352,7 @@ def test_delete_digest_covers_only_confirmed_deletions(
         s3gc_module, args_factory, monkeypatch, [[("a", 1, "t")]], dryrun_flag=True
     )["digest"]
 
-    class NonRetryable(S3DeleteError):
+    class NonRetryable(KeyDeleteError):
         def __init__(self, name):
             super().__init__(name, code="AccessDenied")
 

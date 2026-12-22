@@ -2747,8 +2747,13 @@ def test_invalid_delete_limits_are_rejected_before_any_delete(
 
 def test_new_options_have_safe_defaults_and_env_names(monkeypatch):
     module = _load_with_env(monkeypatch)
-    assert module["args"].delete_concurrency == 1
+    # 8, not 1: GCS deletes one object per request, and one thread takes
+    # most of a day for a million objects.
+    assert module["args"].delete_concurrency == 8
     assert module["args"].max_sample_rows == 2000000
+    # An explicit value, including 1, still wins over the default.
+    module = _load_with_env(monkeypatch, S3GC_DELETE_CONCURRENCY="1")
+    assert module["args"].delete_concurrency == 1
     module = _load_with_env(
         monkeypatch, S3GC_DELETE_CONCURRENCY="8", S3GC_MAX_SAMPLE_ROWS="500"
     )
@@ -2767,6 +2772,28 @@ def test_new_options_accept_dashed_cli_spellings(monkeypatch):
     module = runpy.run_path(str(root / "s3gc.py"), run_name="s3gc_test")
     assert module["args"].delete_concurrency == 4
     assert module["args"].max_sample_rows == 9
+
+
+def test_batch_delete_starts_no_threads_at_the_default_concurrency(
+    s3gc_module, args_factory, monkeypatch
+):
+    """DeleteObjects already sends 1000 keys per request; the threads are only
+    for the per-object path, so the default must not reach AWS."""
+
+    def no_threads(*args, **kwargs):
+        raise AssertionError("batch delete must not start delete threads")
+
+    journal = []
+    minio = ScriptedMinio([[]], journal)
+    namespace, client, _ = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, [[("a", 1, "t"), ("b", 2, "t")]],
+        minio=minio, use_remove_objects=True, delete_concurrency=8,
+    )
+    monkeypatch.setitem(namespace, "Thread", no_threads)
+    s3gc_module["do_use"]()
+
+    assert minio.requests == [["a", "b"]]
+    assert [r[0] for r in client.inserts[0][1]] == ["a", "b"]
 
 
 def test_concurrent_deletes_overlap_and_checkpoint_once_per_batch(

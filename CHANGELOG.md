@@ -47,7 +47,7 @@ See `CLAUDE.md`, rule 4. Describe findings by the behavior they expose.
 
 ### Added
 
-- `--delete-concurrency` / `S3GC_DELETE_CONCURRENCY` (default 1, refused below
+- `--delete-concurrency` / `S3GC_DELETE_CONCURRENCY` (default 8, refused below
   1): per-object deletion (GCS, or `--use-remove-objects false`) runs on
   worker threads within each batch. Confirmed deletes are still checkpointed once
   per batch, and any failure still raises `S3DeletionError` afterwards. The
@@ -56,6 +56,10 @@ See `CLAUDE.md`, rule 4. Describe findings by the behavior they expose.
   across the drained sample. Request membership and checkpoint grouping
   therefore differ from v0.9.0: a key from a later stream block can share a
   request with an earlier failing key.
+  The default is 8 because one thread needs roughly 14 to 28 hours per million
+  GCS objects at 50 to 100 ms per DELETE. Eight threads send about 80 to 160
+  requests per second, far below GCS's initial per-bucket write rate. Batch
+  `DeleteObjects` (AWS) starts no threads. Set 1 for one delete at a time.
 - GCS answers DELETE of a missing key with `NoSuchKey` (AWS: 204). The
   per-object path still treats that as a failure, as in v0.9.0. See `TODO.md`.
 - Optional `DELETE_CONCURRENCY` and `MAX_SAMPLE_ROWS` keys in the Kubernetes

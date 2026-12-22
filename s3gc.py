@@ -394,7 +394,7 @@ parser.add_argument(
     "--deleteconcurrency",
     dest="delete_concurrency",
     type=int,
-    default=1,
+    default=8,
     help=(
         "Concurrent per-object S3 deletes within a batch (used only when "
         "--use-remove-objects is false, e.g. on GCS). 1 deletes one object at a time"

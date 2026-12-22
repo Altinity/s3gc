@@ -3207,3 +3207,352 @@ def test_stream_failure_mid_drain_deletes_and_tombstones_nothing(
     with pytest.raises(ConnectionDropped):
         s3gc_module["do_use"]()
     assert minio.removed == [] and client.inserts == []
+
+
+# ---------------------------------------------------------------------------
+# Machine-readable run summary.
+#
+# Problem: a program that schedules s3gc had to parse log messages to learn
+# what a run found, and the request counts were not recorded anywhere.
+# Acceptance criteria: see the spec commit. In short, one JSON line on stdout
+# and the same JSON in a `summary` run-log row, with counters per phase.
+# ---------------------------------------------------------------------------
+
+
+def _collect_setup(s3gc_module, args_factory, monkeypatch, objects, **overrides):
+    namespace = s3gc_module["do_collect"].__globals__
+
+    class Minio:
+        def list_objects(self, bucket, prefix, recursive, start_after):
+            return iter(objects)
+
+    values = dict(age=24, collectbatchsize=1000, total=None, collectafter="",
+                  s3path="", createdatabase_flag=False, drop_collecttable_flag=False,
+                  samples=4)
+    values.update(overrides)
+    monkeypatch.setitem(namespace, "args", args_factory(**values))
+    monkeypatch.setitem(namespace, "minio_client", Minio())
+    monkeypatch.setitem(namespace, "ch_client", RecordingCH())
+    monkeypatch.setitem(namespace, "ch_writer", RecordingCH())
+    monkeypatch.setitem(namespace, "tname", "`aux`")
+    monkeypatch.setitem(namespace, "run_stats", {})
+    return namespace
+
+
+def _s3_object(name, size, age_hours):
+    import datetime
+
+    return types.SimpleNamespace(
+        object_name=name,
+        size=size,
+        last_modified=datetime.datetime.now(datetime.timezone.utc)
+        - datetime.timedelta(hours=age_hours),
+    )
+
+
+def test_collect_summary_counts_every_listed_object_and_list_request(
+    s3gc_module, args_factory, monkeypatch
+):
+    """Objects too young for the inventory were still listed, and still cost a request."""
+    objects = [_s3_object(f"old-{i}", 3, 48) for i in range(2000)]
+    objects += [_s3_object(f"young-{i}", 5, 1) for i in range(500)]
+    namespace = _collect_setup(s3gc_module, args_factory, monkeypatch, objects)
+
+    s3gc_module["do_collect"]()
+
+    assert namespace["run_stats"]["collect"] == {
+        "objects_listed": 2500,
+        "objects": 2000,
+        "bytes": 6000,
+        "list_requests": 3,
+    }
+
+
+def test_collect_summary_counts_one_request_for_an_empty_listing(
+    s3gc_module, args_factory, monkeypatch
+):
+    namespace = _collect_setup(s3gc_module, args_factory, monkeypatch, [])
+
+    s3gc_module["do_collect"]()
+
+    assert namespace["run_stats"]["collect"]["objects_listed"] == 0
+    assert namespace["run_stats"]["collect"]["list_requests"] == 1
+
+
+def _use_stats(s3gc_module, args_factory, monkeypatch, blocks, **overrides):
+    namespace, client, journal = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, blocks, **overrides
+    )
+    monkeypatch.setitem(namespace, "run_stats", {})
+    s3gc_module["do_use"]()
+    return namespace["run_stats"]["use"]
+
+
+def test_dry_run_summary_reports_candidates_and_sends_no_delete(
+    s3gc_module, args_factory, monkeypatch
+):
+    stats = _use_stats(
+        s3gc_module, args_factory, monkeypatch,
+        [[("a", 1, "t"), ("b", 2, "t")], [("c", 3, "t")]], dryrun_flag=True,
+    )
+
+    assert stats["objects"] == 3 and stats["bytes"] == 6
+    assert stats["samples"] == 1
+    assert stats["delete_requests"] == 0
+    assert re.fullmatch(r"[0-9a-f]{16}", stats["digest"])
+
+
+def test_summary_digest_ignores_order_and_sees_a_changed_size(
+    s3gc_module, args_factory, monkeypatch
+):
+    def digest(blocks):
+        return _use_stats(
+            s3gc_module, args_factory, monkeypatch, blocks, dryrun_flag=True
+        )["digest"]
+
+    first = digest([[("a", 1, "t"), ("b", 2, "t")], [("c", 3, "t")]])
+    assert digest([[("c", 3, "t")], [("b", 2, "t"), ("a", 1, "t")]]) == first
+    assert digest([[("a", 1, "t"), ("b", 2, "t")], [("c", 4, "t")]]) != first
+    assert digest([[("a", 1, "t"), ("b", 2, "t")]]) != first
+
+
+def test_delete_summary_counts_requests_including_retries(
+    s3gc_module, args_factory, monkeypatch
+):
+    monkeypatch.setitem(s3gc_module["do_use"].__globals__, "_sleep", lambda seconds: None)
+    minio = ScriptedMinio([[KeyDeleteError("b")], []])
+    stats = _use_stats(
+        s3gc_module, args_factory, monkeypatch,
+        [[("a", 1, "t"), ("b", 2, "t")]], minio=minio, use_remove_objects=True,
+    )
+
+    assert minio.requests == [["a", "b"], ["b"]]
+    assert stats["delete_requests"] == 2
+    assert stats["objects"] == 2 and stats["bytes"] == 3
+
+
+def test_delete_summary_counts_one_request_per_object_without_batch_delete(
+    s3gc_module, args_factory, monkeypatch
+):
+    stats = _use_stats(
+        s3gc_module, args_factory, monkeypatch,
+        [[("a", 1, "t"), ("b", 2, "t"), ("c", 3, "t")]],
+        use_remove_objects=False, delete_concurrency=2,
+    )
+
+    assert stats["delete_requests"] == 3
+    assert stats["objects"] == 3
+
+
+def test_delete_digest_covers_only_confirmed_deletions(
+    s3gc_module, args_factory, monkeypatch
+):
+    """The digest must describe what was removed, not what was attempted."""
+    dry = _use_stats(
+        s3gc_module, args_factory, monkeypatch, [[("a", 1, "t")]], dryrun_flag=True
+    )["digest"]
+
+    class NonRetryable(KeyDeleteError):
+        def __init__(self, name):
+            super().__init__(name, code="AccessDenied")
+
+    namespace, _, _ = _journal_setup(
+        s3gc_module, args_factory, monkeypatch, [[("a", 1, "t"), ("b", 2, "t")]],
+        minio=ScriptedMinio([[NonRetryable("b")]]), use_remove_objects=True,
+    )
+    monkeypatch.setitem(namespace, "run_stats", {})
+    with pytest.raises(s3gc_module["S3DeletionError"]):
+        s3gc_module["do_use"]()
+
+    # The run failed, so no summary is emitted, but the counters are honest.
+    assert namespace["run_stats"]["use"]["digest"] == dry
+    assert namespace["run_stats"]["use"]["objects"] == 1
+
+
+def _emit(s3gc_module, args_factory, monkeypatch, capsys, stats, **overrides):
+    writer = RecordingCH()
+    namespace = _enable_run_log(s3gc_module, monkeypatch, writer)
+    values = dict(s3bucket="the-bucket", s3path="pre/fix/", s3diskname="s3",
+                  clustername="prod", dryrun_flag=True, usecollected_flag=True,
+                  collectonly_flag=False, age=24, useage=24)
+    values.update(overrides)
+    monkeypatch.setitem(namespace, "args", args_factory(**values))
+    monkeypatch.setitem(namespace, "log_tname", "`aux_log`")
+    monkeypatch.setitem(namespace, "run_stats", stats)
+    capsys.readouterr()
+    s3gc_module["emit_summary"]()
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    rows = [dict(zip(s3gc_module["RUN_LOG_COLUMNS"], row))
+            for _, inserted, _ in writer.inserts for row in inserted]
+    return lines, rows
+
+
+def test_summary_is_one_json_line_and_the_same_json_in_the_run_log(
+    s3gc_module, args_factory, monkeypatch, capsys
+):
+    import json
+
+    monkeypatch.setenv("S3GC_IMAGE", "registry.example/s3gc@sha256:" + "a" * 64)
+    use = {"objects": 7, "bytes": 70, "samples": 4, "delete_requests": 0, "digest": "0" * 16}
+    lines, rows = _emit(s3gc_module, args_factory, monkeypatch, capsys, {"use": use})
+
+    assert len(lines) == 1
+    summary = json.loads(lines[0])
+    assert summary["type"] == "s3gc-summary"
+    assert summary["run_id"] == "test-run"
+    assert summary["phase"] == "dry-run" and summary["dry_run"] is True
+    assert summary["s3bucket"] == "the-bucket" and summary["s3path"] == "pre/fix/"
+    assert summary["s3diskname"] == "s3" and summary["clustername"] == "prod"
+    assert summary["age_hours"] == 24 and summary["useage_hours"] == 24
+    assert summary["version"] == s3gc_module["__version__"]
+    assert summary["image"] == "registry.example/s3gc@sha256:" + "a" * 64
+    assert isinstance(summary["elapsed_seconds"], (int, float))
+    assert summary["use"] == use
+
+    assert [row["event"] for row in rows] == ["summary"]
+    assert rows[0]["message"] == lines[0]
+    assert rows[0]["objects"] == 7 and rows[0]["bytes"] == 70
+
+
+def test_summary_carries_no_credentials(s3gc_module, args_factory, monkeypatch, capsys):
+    secrets = dict(chpass="ch-pass-1", s3accesskey="AKIAEXAMPLE1",
+                   s3secretkey="secret-key-2", s3sessiontoken="token-3")
+    lines, rows = _emit(
+        s3gc_module, args_factory, monkeypatch, capsys,
+        {"collect": {"objects_listed": 1, "objects": 1, "bytes": 1, "list_requests": 1}},
+        collectonly_flag=True, usecollected_flag=False, dryrun_flag=False, **secrets,
+    )
+
+    for secret in secrets.values():
+        assert secret not in lines[0]
+        assert secret not in rows[0]["message"]
+
+
+def test_summary_is_printed_when_the_run_log_is_disabled(
+    s3gc_module, args_factory, monkeypatch, capsys
+):
+    import json
+
+    namespace = s3gc_module["emit_summary"].__globals__
+    monkeypatch.setitem(namespace, "run_log_enabled", False)
+    monkeypatch.setitem(namespace, "run_id", "")
+    monkeypatch.setitem(namespace, "run_stats", {})
+    monkeypatch.setitem(
+        namespace, "args",
+        args_factory(runid="job-9", dryrun_flag=True, usecollected_flag=True,
+                     collectonly_flag=False, age=0),
+    )
+    capsys.readouterr()
+    s3gc_module["emit_summary"]()
+
+    summary = json.loads(capsys.readouterr().out.strip())
+    assert summary["run_id"] == "job-9"
+
+
+def _main_with_stubs(s3gc_module, args_factory, monkeypatch, do_use):
+    namespace = s3gc_module["main"].__globals__
+    order = []
+    for name in ("connect_to_ch", "preflight_database_replicas", "init_run_log",
+                 "connect_to_s3", "do_collect"):
+        monkeypatch.setitem(namespace, name, lambda name=name: order.append(name))
+    monkeypatch.setitem(namespace, "do_use", do_use)
+    monkeypatch.setitem(namespace, "emit_summary", lambda: order.append("summary"))
+    monkeypatch.setitem(
+        namespace, "run_log", lambda event, *a, **k: order.append(f"log:{event}")
+    )
+    monkeypatch.setitem(namespace, "graceful_exit", lambda: order.append("exit"))
+    monkeypatch.setitem(
+        namespace, "args",
+        args_factory(usecollected_flag=True, collectonly_flag=False, dryrun_flag=True,
+                     debug_flag=False),
+    )
+    return order
+
+
+def test_main_writes_the_summary_before_the_finish_row(
+    s3gc_module, args_factory, monkeypatch
+):
+    order = _main_with_stubs(s3gc_module, args_factory, monkeypatch, lambda: None)
+
+    s3gc_module["main"]()
+
+    assert order[-4:] == ["log:start", "summary", "log:finish", "exit"]
+
+
+def test_main_writes_no_summary_for_a_failed_run(s3gc_module, args_factory, monkeypatch):
+    def failing_use():
+        raise s3gc_module["UserVisibleError"]("boom")
+
+    order = _main_with_stubs(s3gc_module, args_factory, monkeypatch, failing_use)
+
+    with pytest.raises(SystemExit):
+        s3gc_module["main"]()
+
+    assert "summary" not in order
+    assert order[-1] == "log:error"
+
+
+def test_version_matches_the_newest_changelog_release(s3gc_module):
+    released = re.search(
+        r"(?m)^## \[(\d+\.\d+\.\d+)\]", (ROOT / "CHANGELOG.md").read_text()
+    ).group(1)
+
+    assert s3gc_module["__version__"] == released
+
+
+def test_renderer_passes_the_pinned_image_to_the_job(tmp_path):
+    result = _render(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    image = re.search(r"(?m)^IMAGE=(.*)$", (ROOT / "deploy/kubernetes/example.env").read_text()).group(1)
+    assert "- name: S3GC_IMAGE" in result.stdout
+    assert f'value: "{image}"' in result.stdout
+
+
+def test_interactive_delete_with_nothing_to_do_still_writes_a_summary(
+    s3gc_module, args_factory, monkeypatch, capsys
+):
+    """Zero candidates is a completed run with a result, not a missing one."""
+    import json
+
+    namespace = s3gc_module["do_use"].__globals__
+
+    class NothingToDoCH(RecordingCH):
+        def query(self, query):
+            if "COUNT(1), SUM(size)" in query:
+                return types.SimpleNamespace(result_rows=[(0, None)])
+            return super().query(query)
+
+    writer = RecordingCH()
+    monkeypatch.setitem(
+        namespace, "args",
+        args_factory(interactive_flag=True, dryrun_flag=False, usecollected_flag=True,
+                     collectonly_flag=False, samples=4),
+    )
+    monkeypatch.setitem(namespace, "ch_client", NothingToDoCH())
+    monkeypatch.setitem(namespace, "ch_writer", writer)
+    monkeypatch.setitem(namespace, "run_log_enabled", True)
+    monkeypatch.setitem(namespace, "run_id", "test-run")
+    monkeypatch.setitem(namespace, "log_tname", "`aux_log`")
+    monkeypatch.setitem(namespace, "run_stats", {})
+    monkeypatch.setattr(os, "isatty", lambda fd: True)
+    monkeypatch.setattr(sys.stdout, "fileno", lambda: 1, raising=False)
+    monkeypatch.setattr(sys.stdin, "fileno", lambda: 0, raising=False)
+
+    def stop():
+        raise SystemExit(0)
+
+    monkeypatch.setitem(namespace, "graceful_exit", stop)
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit):
+        s3gc_module["do_use"]()
+
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    assert len(lines) == 1
+    summary = json.loads(lines[0])
+    assert summary["use"] == {
+        "objects": 0, "bytes": 0, "samples": 4, "delete_requests": 0, "digest": "0" * 16,
+    }
+    events = [row[3] for _, rows, _ in writer.inserts for row in rows]
+    assert events == ["summary", "finish"]

@@ -108,3 +108,6 @@ spec:
             # Job that wrote it after the pod and its logs are gone.
             - name: S3GC_RUNID
               value: "${JOB_NAME}"
+            # Reported in the run summary: a pod cannot read its own image digest.
+            - name: S3GC_IMAGE
+              value: "${IMAGE}"
